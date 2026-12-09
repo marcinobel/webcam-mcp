@@ -454,7 +454,11 @@ changed the design, plus one implementation limitation that remains:
   is a no-op. The resulting Objective-C exception aborts the process on modern Rust. All
   writes we expose go through the local `mod avf` (objc `msg_send`): correct selectors,
   `lockForConfiguration`/`unlockForConfiguration` pairing, range checks before calls that
-  could raise. `objc` is a direct dependency on macOS.
+  could raise, a `respondsToSelector:` guard before every optional setter/reader
+  (`not_exposed_by_backend` when absent), and a read-back of the mode/lens position/zoom/
+  bias after each write (applied only when the device reports the new value within
+  tolerance). `get_controls` likewise probes each group before reading it, so a camera that
+  omits part of the API cannot abort the server. `objc` is a direct dependency on macOS.
 - **The frame queue is unbounded.** A warm session accumulates 1080p frames at ~130 MB/s
   while idle, i.e. gigabytes per minute. `nokhwa` and `nokhwa-bindings-macos` are vendored
   with a one-slot queue and a non-blocking send (`vendor/README.md`); an idle-RSS regression

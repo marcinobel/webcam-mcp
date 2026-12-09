@@ -1230,6 +1230,14 @@ mod avf {
 
     fn mode_supported(dev: &AVCaptureDevice, mode: Mode, value: i64) -> bool {
         let inner = dev.inner();
+        let selector = match mode {
+            Mode::Focus => sel!(isFocusModeSupported:),
+            Mode::Exposure => sel!(isExposureModeSupported:),
+            Mode::WhiteBalance => sel!(isWhiteBalanceModeSupported:),
+        };
+        if !dev.responds_to(selector) {
+            return false;
+        }
         let ok: BOOL = unsafe {
             match mode {
                 Mode::Focus => msg_send![inner, isFocusModeSupported: value],
@@ -1240,8 +1248,55 @@ mod avf {
         ok == YES
     }
 
+    fn read_mode(dev: &AVCaptureDevice, mode: Mode) -> i64 {
+        let inner = dev.inner();
+        unsafe {
+            match mode {
+                Mode::Focus => msg_send![inner, focusMode],
+                Mode::Exposure => msg_send![inner, exposureMode],
+                Mode::WhiteBalance => msg_send![inner, whiteBalanceMode],
+            }
+        }
+    }
+
+    /// Poll a read-back value until it lands within `tolerance` of `wanted`.
+    /// Manual controls are asynchronous (lens movement, exposure bias), so a
+    /// single immediate read would report a false rejection.
+    fn wait_for_value(
+        wanted: f64,
+        tolerance: f64,
+        control: &str,
+        timeout: std::time::Duration,
+        read: impl Fn() -> f64,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let actual = read();
+            if (actual - wanted).abs() <= tolerance {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::NotSupportedByCamera {
+                    control: control.to_string(),
+                    reason: format!("device reported {actual:.3} after setting {wanted:.3}"),
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     fn set_mode(dev: &mut AVCaptureDevice, mode: Mode, value: &ControlValue) -> Result<()> {
         let on = as_bool(value, mode.id())?;
+        let (setter, getter) = match mode {
+            Mode::Focus => (sel!(setFocusMode:), sel!(focusMode)),
+            Mode::Exposure => (sel!(setExposureMode:), sel!(exposureMode)),
+            Mode::WhiteBalance => (sel!(setWhiteBalanceMode:), sel!(whiteBalanceMode)),
+        };
+        if !dev.responds_to(setter) || !dev.responds_to(getter) {
+            return Err(Error::NotExposedByBackend {
+                feature: mode.id().into(),
+            });
+        }
         let target = if on {
             if mode_supported(dev, mode, CONTINUOUS) {
                 CONTINUOUS
@@ -1277,6 +1332,13 @@ mod avf {
             }
         }
         dev.unlock();
+        let actual = read_mode(dev, mode);
+        if actual != target {
+            return Err(Error::NotSupportedByCamera {
+                control: mode.id().into(),
+                reason: format!("device reported mode {actual} after setting {target}"),
+            });
+        }
         Ok(())
     }
 
@@ -1297,16 +1359,42 @@ mod avf {
                 reason: "locking focus with a custom lens position is not supported".into(),
             });
         }
+        if !dev.responds_to(sel!(setFocusModeLockedWithLensPosition:completionHandler:))
+            || !dev.responds_to(sel!(lensPosition))
+        {
+            return Err(Error::NotExposedByBackend {
+                feature: "focus_manual".into(),
+            });
+        }
         dev.lock().map_err(map_err)?;
         let _: () = unsafe {
             msg_send![dev.inner(), setFocusModeLockedWithLensPosition: pos as f32 completionHandler: std::ptr::null_mut::<Object>()]
         };
         dev.unlock();
-        Ok(())
+        let inner = dev.inner();
+        wait_for_value(
+            pos,
+            0.05,
+            "focus_manual",
+            std::time::Duration::from_millis(500),
+            || unsafe {
+                let actual: f32 = msg_send![inner, lensPosition];
+                f64::from(actual)
+            },
+        )
     }
 
     fn set_zoom(dev: &mut AVCaptureDevice, value: &ControlValue) -> Result<()> {
         let factor = as_number(value, "zoom_digital")?;
+        if !dev.responds_to(sel!(setVideoZoomFactor:))
+            || !dev.responds_to(sel!(videoZoomFactor))
+            || !dev.responds_to(sel!(minAvailableVideoZoomFactor))
+            || !dev.responds_to(sel!(maxAvailableVideoZoomFactor))
+        {
+            return Err(Error::NotExposedByBackend {
+                feature: "zoom_digital".into(),
+            });
+        }
         let min: f64 = unsafe { msg_send![dev.inner(), minAvailableVideoZoomFactor] };
         let max: f64 = unsafe { msg_send![dev.inner(), maxAvailableVideoZoomFactor] };
         if !(min..=max).contains(&factor) {
@@ -1319,11 +1407,30 @@ mod avf {
         dev.lock().map_err(map_err)?;
         let _: () = unsafe { msg_send![dev.inner(), setVideoZoomFactor: factor] };
         dev.unlock();
-        Ok(())
+        let inner = dev.inner();
+        wait_for_value(
+            factor,
+            0.01,
+            "zoom_digital",
+            std::time::Duration::from_millis(200),
+            || unsafe {
+                let actual: f64 = msg_send![inner, videoZoomFactor];
+                actual
+            },
+        )
     }
 
     fn set_exposure_bias(dev: &mut AVCaptureDevice, value: &ControlValue) -> Result<()> {
         let bias = as_number(value, "exposure_target_bias")?;
+        if !dev.responds_to(sel!(setExposureTargetBias:completionHandler:))
+            || !dev.responds_to(sel!(exposureTargetBias))
+            || !dev.responds_to(sel!(minExposureTargetBias))
+            || !dev.responds_to(sel!(maxExposureTargetBias))
+        {
+            return Err(Error::NotExposedByBackend {
+                feature: "exposure_target_bias".into(),
+            });
+        }
         let min: f32 = unsafe { msg_send![dev.inner(), minExposureTargetBias] };
         let max: f32 = unsafe { msg_send![dev.inner(), maxExposureTargetBias] };
         if !((min as f64)..=(max as f64)).contains(&bias) {
@@ -1338,7 +1445,17 @@ mod avf {
             msg_send![dev.inner(), setExposureTargetBias: bias as f32 completionHandler: std::ptr::null_mut::<Object>()]
         };
         dev.unlock();
-        Ok(())
+        let inner = dev.inner();
+        wait_for_value(
+            bias,
+            0.1,
+            "exposure_target_bias",
+            std::time::Duration::from_millis(300),
+            || unsafe {
+                let actual: f32 = msg_send![inner, exposureTargetBias];
+                f64::from(actual)
+            },
+        )
     }
 }
 

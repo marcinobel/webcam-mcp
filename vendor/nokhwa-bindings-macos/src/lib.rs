@@ -1023,9 +1023,26 @@ mod internal {
         locked: bool,
     }
 
+    fn object_responds_to(obj: *mut Object, selector: Sel) -> bool {
+        if obj.is_null() {
+            return false;
+        }
+        unsafe {
+            let responds: BOOL = msg_send![obj, respondsToSelector: selector];
+            responds == YES
+        }
+    }
+
     impl AVCaptureDevice {
         pub fn inner(&self) -> *mut Object {
             self.inner
+        }
+
+        /// Whether the device implements `selector`. External and older
+        /// cameras omit parts of the manual-control API, and sending an
+        /// unknown selector raises an ObjC exception that aborts.
+        pub fn responds_to(&self, selector: Sel) -> bool {
+            object_responds_to(self.inner, selector)
         }
     }
 
@@ -1329,22 +1346,26 @@ mod internal {
         // 5 => Exposure ISO
         // 6 => Exposure Duration
         pub fn get_controls(&self) -> Result<Vec<CameraControl>, NokhwaError> {
+            // Patched by webcam-mcp: external and older cameras omit parts of
+            // the manual-control API. Sending an unknown selector raises an
+            // ObjC exception, which aborts, so probe each group first and
+            // omit the controls the device does not implement.
             let active_format: *mut Object = unsafe { msg_send![self.inner, activeFormat] };
 
             let mut controls = vec![];
-            // get focus modes
+            let mut focus_auto = NO;
+            let mut focus_continuous = NO;
 
-            let focus_current: NSInteger = unsafe { msg_send![self.inner, focusMode] };
-            let focus_locked: BOOL =
-                unsafe { msg_send![self.inner, isFocusModeSupported:NSInteger::from(0)] };
-            let focus_auto: BOOL =
-                unsafe { msg_send![self.inner, isFocusModeSupported:NSInteger::from(1)] };
-            let focus_continuous: BOOL =
-                unsafe { msg_send![self.inner, isFocusModeSupported:NSInteger::from(2)] };
+            if self.responds_to(sel!(focusMode)) && self.responds_to(sel!(isFocusModeSupported:)) {
+                let focus_current: NSInteger = unsafe { msg_send![self.inner, focusMode] };
+                let focus_locked: BOOL =
+                    unsafe { msg_send![self.inner, isFocusModeSupported:NSInteger::from(0)] };
+                focus_auto =
+                    unsafe { msg_send![self.inner, isFocusModeSupported:NSInteger::from(1)] };
+                focus_continuous =
+                    unsafe { msg_send![self.inner, isFocusModeSupported:NSInteger::from(2)] };
 
-            {
                 let mut supported_focus_values = vec![];
-
                 if focus_locked == YES {
                     supported_focus_values.push(0)
                 }
@@ -1368,67 +1389,77 @@ mod internal {
                 ));
             }
 
-            let focus_poi_supported: BOOL =
-                unsafe { msg_send![self.inner, isFocusPointOfInterestSupported] };
-            let focus_poi: CGPoint = unsafe { msg_send![self.inner, focusPointOfInterest] };
-
-            controls.push(CameraControl::new(
-                KnownCameraControl::Other(0),
-                "FocusPointOfInterest".to_string(),
-                ControlValueDescription::Point {
-                    value: (focus_poi.x as f64, focus_poi.y as f64),
-                    default: (0.5, 0.5),
-                },
-                if focus_poi_supported == NO {
-                    vec![
-                        KnownCameraControlFlag::Disabled,
-                        KnownCameraControlFlag::ReadOnly,
-                    ]
-                } else {
-                    vec![]
-                },
-                focus_auto == YES || focus_continuous == YES,
-            ));
-
-            let focus_manual: BOOL =
-                unsafe { msg_send![self.inner, isLockingFocusWithCustomLensPositionSupported] };
-            let focus_lenspos: f32 = unsafe { msg_send![self.inner, lensPosition] };
-
-            controls.push(CameraControl::new(
-                KnownCameraControl::Other(1),
-                "FocusManualLensPosition".to_string(),
-                ControlValueDescription::FloatRange {
-                    min: 0.0,
-                    max: 1.0,
-                    value: focus_lenspos as f64,
-                    step: f64::MIN_POSITIVE,
-                    default: 1.0,
-                },
-                if focus_manual == YES {
-                    vec![]
-                } else {
-                    vec![
-                        KnownCameraControlFlag::Disabled,
-                        KnownCameraControlFlag::ReadOnly,
-                    ]
-                },
-                focus_manual == YES,
-            ));
-
-            // get exposures
-            let exposure_current: NSInteger = unsafe { msg_send![self.inner, exposureMode] };
-            let exposure_locked: BOOL =
-                unsafe { msg_send![self.inner, isExposureModeSupported:NSInteger::from(0)] };
-            let exposure_auto: BOOL =
-                unsafe { msg_send![self.inner, isExposureModeSupported:NSInteger::from(1)] };
-            let exposure_continuous: BOOL =
-                unsafe { msg_send![self.inner, isExposureModeSupported:NSInteger::from(2)] };
-            let exposure_custom: BOOL =
-                unsafe { msg_send![self.inner, isExposureModeSupported:NSInteger::from(3)] };
-
+            if self.responds_to(sel!(isFocusPointOfInterestSupported))
+                && self.responds_to(sel!(focusPointOfInterest))
             {
-                let mut supported_exposure_values = vec![];
+                let focus_poi_supported: BOOL =
+                    unsafe { msg_send![self.inner, isFocusPointOfInterestSupported] };
+                let focus_poi: CGPoint = unsafe { msg_send![self.inner, focusPointOfInterest] };
 
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Other(0),
+                    "FocusPointOfInterest".to_string(),
+                    ControlValueDescription::Point {
+                        value: (focus_poi.x as f64, focus_poi.y as f64),
+                        default: (0.5, 0.5),
+                    },
+                    if focus_poi_supported == NO {
+                        vec![
+                            KnownCameraControlFlag::Disabled,
+                            KnownCameraControlFlag::ReadOnly,
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    focus_auto == YES || focus_continuous == YES,
+                ));
+            }
+
+            if self.responds_to(sel!(isLockingFocusWithCustomLensPositionSupported))
+                && self.responds_to(sel!(lensPosition))
+            {
+                let focus_manual: BOOL = unsafe {
+                    msg_send![self.inner, isLockingFocusWithCustomLensPositionSupported]
+                };
+                let focus_lenspos: f32 = unsafe { msg_send![self.inner, lensPosition] };
+
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Other(1),
+                    "FocusManualLensPosition".to_string(),
+                    ControlValueDescription::FloatRange {
+                        min: 0.0,
+                        max: 1.0,
+                        value: focus_lenspos as f64,
+                        step: f64::MIN_POSITIVE,
+                        default: 1.0,
+                    },
+                    if focus_manual == YES {
+                        vec![]
+                    } else {
+                        vec![
+                            KnownCameraControlFlag::Disabled,
+                            KnownCameraControlFlag::ReadOnly,
+                        ]
+                    },
+                    focus_manual == YES,
+                ));
+            }
+
+            let mut exposure_custom = NO;
+            if self.responds_to(sel!(exposureMode))
+                && self.responds_to(sel!(isExposureModeSupported:))
+            {
+                let exposure_current: NSInteger = unsafe { msg_send![self.inner, exposureMode] };
+                let exposure_locked: BOOL =
+                    unsafe { msg_send![self.inner, isExposureModeSupported:NSInteger::from(0)] };
+                let exposure_auto: BOOL =
+                    unsafe { msg_send![self.inner, isExposureModeSupported:NSInteger::from(1)] };
+                let exposure_continuous: BOOL =
+                    unsafe { msg_send![self.inner, isExposureModeSupported:NSInteger::from(2)] };
+                exposure_custom =
+                    unsafe { msg_send![self.inner, isExposureModeSupported:NSInteger::from(3)] };
+
+                let mut supported_exposure_values = vec![];
                 if exposure_locked == YES {
                     supported_exposure_values.push(0);
                 }
@@ -1455,152 +1486,184 @@ mod internal {
                 ));
             }
 
-            let exposure_poi_supported: BOOL =
-                unsafe { msg_send![self.inner, isExposurePointOfInterestSupported] };
-            let exposure_poi: CGPoint = unsafe { msg_send![self.inner, exposurePointOfInterest] };
-
-            controls.push(CameraControl::new(
-                KnownCameraControl::Other(2),
-                "ExposurePointOfInterest".to_string(),
-                ControlValueDescription::Point {
-                    value: (exposure_poi.x as f64, exposure_poi.y as f64),
-                    default: (0.5, 0.5),
-                },
-                if exposure_poi_supported == NO {
-                    vec![
-                        KnownCameraControlFlag::Disabled,
-                        KnownCameraControlFlag::ReadOnly,
-                    ]
-                } else {
-                    vec![]
-                },
-                focus_auto == YES || focus_continuous == YES,
-            ));
-
-            let expposure_face_driven_supported: BOOL =
-                unsafe { msg_send![self.inner, isFaceDrivenAutoExposureEnabled] };
-            let exposure_face_driven: BOOL = unsafe {
-                msg_send![
-                    self.inner,
-                    automaticallyAdjustsFaceDrivenAutoExposureEnabled
-                ]
-            };
-
-            controls.push(CameraControl::new(
-                KnownCameraControl::Other(3),
-                "ExposureFaceDriven".to_string(),
-                ControlValueDescription::Boolean {
-                    value: exposure_face_driven == YES,
-                    default: false,
-                },
-                if expposure_face_driven_supported == NO {
-                    vec![
-                        KnownCameraControlFlag::Disabled,
-                        KnownCameraControlFlag::ReadOnly,
-                    ]
-                } else {
-                    vec![]
-                },
-                exposure_poi_supported == YES,
-            ));
-
-            let exposure_bias: f32 = unsafe { msg_send![self.inner, exposureTargetBias] };
-            let exposure_bias_min: f32 = unsafe { msg_send![self.inner, minExposureTargetBias] };
-            let exposure_bias_max: f32 = unsafe { msg_send![self.inner, maxExposureTargetBias] };
-
-            controls.push(CameraControl::new(
-                KnownCameraControl::Other(4),
-                "ExposureBiasTarget".to_string(),
-                ControlValueDescription::FloatRange {
-                    min: exposure_bias_min as f64,
-                    max: exposure_bias_max as f64,
-                    value: exposure_bias as f64,
-                    step: f32::MIN_POSITIVE as f64,
-                    default: unsafe { AVCaptureExposureTargetBiasCurrent } as f64,
-                },
-                vec![],
-                true,
-            ));
-
-            let exposure_duration: CMTime = unsafe { msg_send![self.inner, exposureDuration] };
-            let exposure_duration_min: CMTime =
-                unsafe { msg_send![active_format, minExposureDuration] };
-            let exposure_duration_max: CMTime =
-                unsafe { msg_send![active_format, maxExposureDuration] };
-
-            controls.push(CameraControl::new(
-                KnownCameraControl::Gamma,
-                "ExposureDuration".to_string(),
-                ControlValueDescription::IntegerRange {
-                    min: exposure_duration_min.value,
-                    max: exposure_duration_max.value,
-                    value: exposure_duration.value,
-                    step: 1,
-                    default: unsafe { AVCaptureExposureDurationCurrent.value },
-                },
-                if exposure_custom == YES {
-                    vec![
-                        KnownCameraControlFlag::ReadOnly,
-                        KnownCameraControlFlag::Volatile,
-                    ]
-                } else {
-                    vec![KnownCameraControlFlag::Volatile]
-                },
-                exposure_custom == YES,
-            ));
-
-            let exposure_iso: f32 = unsafe { msg_send![self.inner, ISO] };
-            let exposure_iso_min: f32 = unsafe { msg_send![active_format, minISO] };
-            let exposure_iso_max: f32 = unsafe { msg_send![active_format, maxISO] };
-
-            controls.push(CameraControl::new(
-                KnownCameraControl::Brightness,
-                "ExposureISO".to_string(),
-                ControlValueDescription::FloatRange {
-                    min: exposure_iso_min as f64,
-                    max: exposure_iso_max as f64,
-                    value: exposure_iso as f64,
-                    step: f32::MIN_POSITIVE as f64,
-                    default: unsafe { AVCaptureISOCurrent } as f64,
-                },
-                if exposure_custom == YES {
-                    vec![
-                        KnownCameraControlFlag::ReadOnly,
-                        KnownCameraControlFlag::Volatile,
-                    ]
-                } else {
-                    vec![KnownCameraControlFlag::Volatile]
-                },
-                exposure_custom == YES,
-            ));
-
-            let lens_aperture: f32 = unsafe { msg_send![self.inner, lensAperture] };
-
-            controls.push(CameraControl::new(
-                KnownCameraControl::Iris,
-                "LensAperture".to_string(),
-                ControlValueDescription::Float {
-                    value: lens_aperture as f64,
-                    default: lens_aperture as f64,
-                    step: lens_aperture as f64,
-                },
-                vec![KnownCameraControlFlag::ReadOnly],
-                false,
-            ));
-
-            // get whiteblaance
-            let white_balance_current: NSInteger =
-                unsafe { msg_send![self.inner, whiteBalanceMode] };
-            let white_balance_manual: BOOL =
-                unsafe { msg_send![self.inner, isWhiteBalanceModeSupported:NSInteger::from(0)] };
-            let white_balance_auto: BOOL =
-                unsafe { msg_send![self.inner, isWhiteBalanceModeSupported:NSInteger::from(1)] };
-            let white_balance_continuous: BOOL =
-                unsafe { msg_send![self.inner, isWhiteBalanceModeSupported:NSInteger::from(2)] };
-
+            let mut exposure_poi_supported = NO;
+            if self.responds_to(sel!(isExposurePointOfInterestSupported))
+                && self.responds_to(sel!(exposurePointOfInterest))
             {
-                let mut possible = vec![];
+                exposure_poi_supported =
+                    unsafe { msg_send![self.inner, isExposurePointOfInterestSupported] };
+                let exposure_poi: CGPoint =
+                    unsafe { msg_send![self.inner, exposurePointOfInterest] };
 
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Other(2),
+                    "ExposurePointOfInterest".to_string(),
+                    ControlValueDescription::Point {
+                        value: (exposure_poi.x as f64, exposure_poi.y as f64),
+                        default: (0.5, 0.5),
+                    },
+                    if exposure_poi_supported == NO {
+                        vec![
+                            KnownCameraControlFlag::Disabled,
+                            KnownCameraControlFlag::ReadOnly,
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    focus_auto == YES || focus_continuous == YES,
+                ));
+            }
+
+            if self.responds_to(sel!(isFaceDrivenAutoExposureEnabled))
+                && self.responds_to(sel!(automaticallyAdjustsFaceDrivenAutoExposureEnabled))
+            {
+                let face_driven_supported: BOOL =
+                    unsafe { msg_send![self.inner, isFaceDrivenAutoExposureEnabled] };
+                let exposure_face_driven: BOOL = unsafe {
+                    msg_send![self.inner, automaticallyAdjustsFaceDrivenAutoExposureEnabled]
+                };
+
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Other(3),
+                    "ExposureFaceDriven".to_string(),
+                    ControlValueDescription::Boolean {
+                        value: exposure_face_driven == YES,
+                        default: false,
+                    },
+                    if face_driven_supported == NO {
+                        vec![
+                            KnownCameraControlFlag::Disabled,
+                            KnownCameraControlFlag::ReadOnly,
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    exposure_poi_supported == YES,
+                ));
+            }
+
+            if self.responds_to(sel!(exposureTargetBias))
+                && self.responds_to(sel!(minExposureTargetBias))
+                && self.responds_to(sel!(maxExposureTargetBias))
+            {
+                let exposure_bias: f32 = unsafe { msg_send![self.inner, exposureTargetBias] };
+                let exposure_bias_min: f32 =
+                    unsafe { msg_send![self.inner, minExposureTargetBias] };
+                let exposure_bias_max: f32 =
+                    unsafe { msg_send![self.inner, maxExposureTargetBias] };
+
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Other(4),
+                    "ExposureBiasTarget".to_string(),
+                    ControlValueDescription::FloatRange {
+                        min: exposure_bias_min as f64,
+                        max: exposure_bias_max as f64,
+                        value: exposure_bias as f64,
+                        step: f32::MIN_POSITIVE as f64,
+                        default: unsafe { AVCaptureExposureTargetBiasCurrent } as f64,
+                    },
+                    vec![],
+                    true,
+                ));
+            }
+
+            if !active_format.is_null()
+                && self.responds_to(sel!(exposureDuration))
+                && object_responds_to(active_format, sel!(minExposureDuration))
+                && object_responds_to(active_format, sel!(maxExposureDuration))
+            {
+                let exposure_duration: CMTime =
+                    unsafe { msg_send![self.inner, exposureDuration] };
+                let exposure_duration_min: CMTime =
+                    unsafe { msg_send![active_format, minExposureDuration] };
+                let exposure_duration_max: CMTime =
+                    unsafe { msg_send![active_format, maxExposureDuration] };
+
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Gamma,
+                    "ExposureDuration".to_string(),
+                    ControlValueDescription::IntegerRange {
+                        min: exposure_duration_min.value,
+                        max: exposure_duration_max.value,
+                        value: exposure_duration.value,
+                        step: 1,
+                        default: unsafe { AVCaptureExposureDurationCurrent.value },
+                    },
+                    if exposure_custom == YES {
+                        vec![
+                            KnownCameraControlFlag::ReadOnly,
+                            KnownCameraControlFlag::Volatile,
+                        ]
+                    } else {
+                        vec![KnownCameraControlFlag::Volatile]
+                    },
+                    exposure_custom == YES,
+                ));
+            }
+
+            if !active_format.is_null()
+                && self.responds_to(sel!(ISO))
+                && object_responds_to(active_format, sel!(minISO))
+                && object_responds_to(active_format, sel!(maxISO))
+            {
+                let exposure_iso: f32 = unsafe { msg_send![self.inner, ISO] };
+                let exposure_iso_min: f32 = unsafe { msg_send![active_format, minISO] };
+                let exposure_iso_max: f32 = unsafe { msg_send![active_format, maxISO] };
+
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Brightness,
+                    "ExposureISO".to_string(),
+                    ControlValueDescription::FloatRange {
+                        min: exposure_iso_min as f64,
+                        max: exposure_iso_max as f64,
+                        value: exposure_iso as f64,
+                        step: f32::MIN_POSITIVE as f64,
+                        default: unsafe { AVCaptureISOCurrent } as f64,
+                    },
+                    if exposure_custom == YES {
+                        vec![
+                            KnownCameraControlFlag::ReadOnly,
+                            KnownCameraControlFlag::Volatile,
+                        ]
+                    } else {
+                        vec![KnownCameraControlFlag::Volatile]
+                    },
+                    exposure_custom == YES,
+                ));
+            }
+
+            if self.responds_to(sel!(lensAperture)) {
+                let lens_aperture: f32 = unsafe { msg_send![self.inner, lensAperture] };
+
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Iris,
+                    "LensAperture".to_string(),
+                    ControlValueDescription::Float {
+                        value: lens_aperture as f64,
+                        default: lens_aperture as f64,
+                        step: lens_aperture as f64,
+                    },
+                    vec![KnownCameraControlFlag::ReadOnly],
+                    false,
+                ));
+            }
+
+            if self.responds_to(sel!(whiteBalanceMode))
+                && self.responds_to(sel!(isWhiteBalanceModeSupported:))
+            {
+                let white_balance_current: NSInteger =
+                    unsafe { msg_send![self.inner, whiteBalanceMode] };
+                let white_balance_manual: BOOL = unsafe {
+                    msg_send![self.inner, isWhiteBalanceModeSupported:NSInteger::from(0)]
+                };
+                let white_balance_auto: BOOL = unsafe {
+                    msg_send![self.inner, isWhiteBalanceModeSupported:NSInteger::from(1)]
+                };
+                let white_balance_continuous: BOOL = unsafe {
+                    msg_send![self.inner, isWhiteBalanceModeSupported:NSInteger::from(2)]
+                };
+
+                let mut possible = vec![];
                 if white_balance_manual == YES {
                     possible.push(0);
                 }
@@ -1624,63 +1687,70 @@ mod internal {
                 ));
             }
 
-            let white_balance_gains: AVCaptureWhiteBalanceGains =
-                unsafe { msg_send![self.inner, deviceWhiteBalanceGains] };
-            let white_balance_default: AVCaptureWhiteBalanceGains =
-                unsafe { msg_send![self.inner, grayWorldDeviceWhiteBalanceGains] };
-            let white_balancne_max: AVCaptureWhiteBalanceGains =
-                unsafe { msg_send![self.inner, maxWhiteBalanceGain] };
-            let white_balance_gain_supported: BOOL = unsafe {
-                msg_send![
-                    self.inner,
-                    isLockingWhiteBalanceWithCustomDeviceGainsSupported
-                ]
-            };
-
-            controls.push(CameraControl::new(
-                KnownCameraControl::Gain,
-                "WhiteBalanceGain".to_string(),
-                ControlValueDescription::RGB {
-                    value: (
-                        white_balance_gains.redGain as f64,
-                        white_balance_gains.greenGain as f64,
-                        white_balance_gains.blueGain as f64,
-                    ),
-                    max: (
-                        white_balancne_max.redGain as f64,
-                        white_balancne_max.greenGain as f64,
-                        white_balancne_max.blueGain as f64,
-                    ),
-                    default: (
-                        white_balance_default.redGain as f64,
-                        white_balance_default.greenGain as f64,
-                        white_balance_default.blueGain as f64,
-                    ),
-                },
-                if white_balance_gain_supported == YES {
-                    vec![
-                        KnownCameraControlFlag::Disabled,
-                        KnownCameraControlFlag::ReadOnly,
-                    ]
-                } else {
-                    vec![]
-                },
-                white_balance_gain_supported == YES,
-            ));
-
-            // get flash
-            let has_torch: BOOL = unsafe { msg_send![self.inner, isTorchAvailable] };
-            let torch_active: BOOL = unsafe { msg_send![self.inner, isTorchActive] };
-            let torch_off: BOOL =
-                unsafe { msg_send![self.inner, isTorchModeSupported:NSInteger::from(0)] };
-            let torch_on: BOOL =
-                unsafe { msg_send![self.inner, isTorchModeSupported:NSInteger::from(1)] };
-            let torch_auto: BOOL =
-                unsafe { msg_send![self.inner, isTorchModeSupported:NSInteger::from(2)] };
-
+            if self.responds_to(sel!(deviceWhiteBalanceGains))
+                && self.responds_to(sel!(grayWorldDeviceWhiteBalanceGains))
+                && self.responds_to(sel!(maxWhiteBalanceGain))
+                && self.responds_to(sel!(isLockingWhiteBalanceWithCustomDeviceGainsSupported))
             {
-                let mut possible = vec![];
+                let white_balance_gains: AVCaptureWhiteBalanceGains =
+                    unsafe { msg_send![self.inner, deviceWhiteBalanceGains] };
+                let white_balance_default: AVCaptureWhiteBalanceGains =
+                    unsafe { msg_send![self.inner, grayWorldDeviceWhiteBalanceGains] };
+                let white_balance_max: AVCaptureWhiteBalanceGains =
+                    unsafe { msg_send![self.inner, maxWhiteBalanceGain] };
+                let white_balance_gain_supported: BOOL = unsafe {
+                    msg_send![
+                        self.inner,
+                        isLockingWhiteBalanceWithCustomDeviceGainsSupported
+                    ]
+                };
 
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Gain,
+                    "WhiteBalanceGain".to_string(),
+                    ControlValueDescription::RGB {
+                        value: (
+                            white_balance_gains.redGain as f64,
+                            white_balance_gains.greenGain as f64,
+                            white_balance_gains.blueGain as f64,
+                        ),
+                        max: (
+                            white_balance_max.redGain as f64,
+                            white_balance_max.greenGain as f64,
+                            white_balance_max.blueGain as f64,
+                        ),
+                        default: (
+                            white_balance_default.redGain as f64,
+                            white_balance_default.greenGain as f64,
+                            white_balance_default.blueGain as f64,
+                        ),
+                    },
+                    if white_balance_gain_supported == YES {
+                        vec![
+                            KnownCameraControlFlag::Disabled,
+                            KnownCameraControlFlag::ReadOnly,
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    white_balance_gain_supported == YES,
+                ));
+            }
+
+            if self.responds_to(sel!(isTorchAvailable))
+                && self.responds_to(sel!(isTorchActive))
+                && self.responds_to(sel!(isTorchModeSupported:))
+            {
+                let has_torch: BOOL = unsafe { msg_send![self.inner, isTorchAvailable] };
+                let torch_active: BOOL = unsafe { msg_send![self.inner, isTorchActive] };
+                let torch_off: BOOL =
+                    unsafe { msg_send![self.inner, isTorchModeSupported:NSInteger::from(0)] };
+                let torch_on: BOOL =
+                    unsafe { msg_send![self.inner, isTorchModeSupported:NSInteger::from(1)] };
+                let torch_auto: BOOL =
+                    unsafe { msg_send![self.inner, isTorchModeSupported:NSInteger::from(2)] };
+
+                let mut possible = vec![];
                 if torch_off == YES {
                     possible.push(0);
                 }
@@ -1711,11 +1781,12 @@ mod internal {
                 ));
             }
 
-            // get low light boost
-            let has_llb: BOOL = unsafe { msg_send![self.inner, isLowLightBoostSupported] };
-            let llb_enabled: BOOL = unsafe { msg_send![self.inner, isLowLightBoostEnabled] };
-
+            if self.responds_to(sel!(isLowLightBoostSupported))
+                && self.responds_to(sel!(isLowLightBoostEnabled))
             {
+                let has_llb: BOOL = unsafe { msg_send![self.inner, isLowLightBoostSupported] };
+                let llb_enabled: BOOL = unsafe { msg_send![self.inner, isLowLightBoostEnabled] };
+
                 controls.push(CameraControl::new(
                     KnownCameraControl::BacklightComp,
                     "LowLightCompensation".to_string(),
@@ -1735,48 +1806,58 @@ mod internal {
                 ));
             }
 
-            // get zoom factor
-            let zoom_current: CGFloat = unsafe { msg_send![self.inner, videoZoomFactor] };
-            let zoom_min: CGFloat = unsafe { msg_send![self.inner, minAvailableVideoZoomFactor] };
-            let zoom_max: CGFloat = unsafe { msg_send![self.inner, maxAvailableVideoZoomFactor] };
+            if self.responds_to(sel!(videoZoomFactor))
+                && self.responds_to(sel!(minAvailableVideoZoomFactor))
+                && self.responds_to(sel!(maxAvailableVideoZoomFactor))
+            {
+                let zoom_current: CGFloat = unsafe { msg_send![self.inner, videoZoomFactor] };
+                let zoom_min: CGFloat =
+                    unsafe { msg_send![self.inner, minAvailableVideoZoomFactor] };
+                let zoom_max: CGFloat =
+                    unsafe { msg_send![self.inner, maxAvailableVideoZoomFactor] };
 
-            controls.push(CameraControl::new(
-                KnownCameraControl::Zoom,
-                "Zoom".to_string(),
-                ControlValueDescription::FloatRange {
-                    min: zoom_min as f64,
-                    max: zoom_max as f64,
-                    value: zoom_current as f64,
-                    step: f32::MIN_POSITIVE as f64,
-                    default: 1.0,
-                },
-                vec![],
-                true,
-            ));
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Zoom,
+                    "Zoom".to_string(),
+                    ControlValueDescription::FloatRange {
+                        min: zoom_min as f64,
+                        max: zoom_max as f64,
+                        value: zoom_current as f64,
+                        step: f32::MIN_POSITIVE as f64,
+                        default: 1.0,
+                    },
+                    vec![],
+                    true,
+                ));
+            }
 
-            // zoom distortion correction
-            let distortion_correction_supported: BOOL =
-                unsafe { msg_send![self.inner, isGeometricDistortionCorrectionSupported] };
-            let distortion_correction_current_value: BOOL =
-                unsafe { msg_send![self.inner, isGeometricDistortionCorrectionEnabled] };
+            if self.responds_to(sel!(isGeometricDistortionCorrectionSupported))
+                && self.responds_to(sel!(isGeometricDistortionCorrectionEnabled))
+            {
+                let distortion_correction_supported: BOOL =
+                    unsafe { msg_send![self.inner, isGeometricDistortionCorrectionSupported] };
+                let distortion_correction_current_value: BOOL = unsafe {
+                    msg_send![self.inner, isGeometricDistortionCorrectionEnabled]
+                };
 
-            controls.push(CameraControl::new(
-                KnownCameraControl::Other(6),
-                "DistortionCorrection".to_string(),
-                ControlValueDescription::Boolean {
-                    value: distortion_correction_current_value == YES,
-                    default: false,
-                },
-                if distortion_correction_supported == YES {
-                    vec![
-                        KnownCameraControlFlag::ReadOnly,
-                        KnownCameraControlFlag::Disabled,
-                    ]
-                } else {
-                    vec![]
-                },
-                distortion_correction_supported == YES,
-            ));
+                controls.push(CameraControl::new(
+                    KnownCameraControl::Other(6),
+                    "DistortionCorrection".to_string(),
+                    ControlValueDescription::Boolean {
+                        value: distortion_correction_current_value == YES,
+                        default: false,
+                    },
+                    if distortion_correction_supported == YES {
+                        vec![
+                            KnownCameraControlFlag::ReadOnly,
+                            KnownCameraControlFlag::Disabled,
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    distortion_correction_supported == YES,
+                ));
+            }
 
             Ok(controls)
         }

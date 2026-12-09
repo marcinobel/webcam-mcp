@@ -80,6 +80,11 @@ without the main run loop (below) every session survives.
   `supported_formats`, `set_all_locked`, `active_format`,
   `AVCaptureDeviceInput::new`, and `set_frame_format`; the `str_to_nsstr` +1
   strings used as KVC keys and device-type constants are released explicitly.
+- `AVCaptureDevice::responds_to` probes the ObjC selector table; `get_controls`
+  checks each control group (`focus`, POI, manual focus, exposure, bias,
+  duration, ISO, aperture, white balance, gains, torch, low-light, zoom,
+  distortion) before reading it and omits groups the device does not
+  implement.
 
 Why: `AVCaptureDeviceInput`/`AVCaptureVideoDataOutput` autorelease internal
 references when attached to a session. On a blocking thread with no pool they

@@ -1,3 +1,4 @@
+#![allow(unexpected_cfgs)]
 //! Real-hardware proof tests (plan §9/§10). Explicitly:
 //!
 //!   cargo test --test backend_hardware -- --ignored --nocapture --test-threads=1
@@ -351,6 +352,228 @@ fn unknown_and_read_only_controls_have_distinct_codes() {
 #[ignore]
 fn diagnostics() {
     println!("nokhwa_check() = {}", nokhwa::nokhwa_check());
+}
+
+/// Plan §2.6: external/older cameras omit parts of the manual-control API.
+/// Probe the optional selectors and prove `get_controls()` is safe on every
+/// attached camera (an unknown selector would abort, not error).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn optional_control_selectors_are_probed() {
+    use nokhwa_bindings_macos::AVCaptureDevice;
+    use objc::{sel, sel_impl};
+
+    let selectors = [
+        ("focusMode", sel!(focusMode)),
+        ("isFocusModeSupported:", sel!(isFocusModeSupported:)),
+        ("lensPosition", sel!(lensPosition)),
+        (
+            "setFocusModeLockedWithLensPosition:completionHandler:",
+            sel!(setFocusModeLockedWithLensPosition:completionHandler:),
+        ),
+        ("exposureMode", sel!(exposureMode)),
+        ("exposureTargetBias", sel!(exposureTargetBias)),
+        (
+            "setExposureTargetBias:completionHandler:",
+            sel!(setExposureTargetBias:completionHandler:),
+        ),
+        ("videoZoomFactor", sel!(videoZoomFactor)),
+        ("setVideoZoomFactor:", sel!(setVideoZoomFactor:)),
+        ("whiteBalanceMode", sel!(whiteBalanceMode)),
+        ("isTorchAvailable", sel!(isTorchAvailable)),
+        ("isLowLightBoostSupported", sel!(isLowLightBoostSupported)),
+        (
+            "isGeometricDistortionCorrectionSupported",
+            sel!(isGeometricDistortionCorrectionSupported),
+        ),
+        (
+            "isFaceDrivenAutoExposureEnabled",
+            sel!(isFaceDrivenAutoExposureEnabled),
+        ),
+    ];
+
+    let infos = nokhwa::query(nokhwa::utils::ApiBackend::AVFoundation).expect("query");
+    assert!(!infos.is_empty(), "no cameras found");
+    for info in &infos {
+        let dev = AVCaptureDevice::new(info.index()).expect("device");
+        let missing: Vec<&str> = selectors
+            .iter()
+            .filter(|(_, s)| !dev.responds_to(*s))
+            .map(|(name, _)| *name)
+            .collect();
+        println!(
+            "{}: {} of {} optional selectors absent {:?}",
+            info.human_name(),
+            missing.len(),
+            selectors.len(),
+            missing
+        );
+    }
+
+    // The real guard: reading every control must not abort on any camera.
+    let backend = NokhwaBackend::new();
+    for cam in backend.list().expect("list") {
+        let caps = backend.capabilities(&cam).expect("capabilities");
+        println!("{}: {} controls", cam.human_name, caps.controls.len());
+    }
+}
+
+/// Plan §2.6: every write is read back; applied means the device reported the
+/// new value within tolerance. Restores the auto modes afterwards.
+#[cfg(target_os = "macos")]
+fn exercise_manual_controls(backend: &NokhwaBackend, cam: &webcam_mcp::backend::CameraDescriptor) {
+    fn current(controls: &[webcam_mcp::backend::ControlDescriptor], id: &str) -> ControlValue {
+        controls
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.current.clone())
+            .unwrap_or_else(|| panic!("control {id} missing"))
+    }
+
+    let mut session = backend.open(cam, None).expect("open camera");
+
+    for (id, off, on) in [
+        ("focus_auto", false, true),
+        ("exposure_auto", false, true),
+        ("whitebalance_auto", false, true),
+    ] {
+        let controls = session.controls().expect("controls");
+        let Some(desc) = controls.iter().find(|c| c.id == id) else {
+            println!("{id}: not reported on this camera; skipped");
+            continue;
+        };
+        if !desc.manual_supported && !desc.auto_supported {
+            println!("{id}: read-only on this camera; skipped");
+            continue;
+        }
+        session
+            .set_control(id, ControlValue::Bool(off))
+            .unwrap_or_else(|e| panic!("{id}=off rejected: {e}"));
+        let controls = session.controls().expect("controls");
+        assert_eq!(
+            current(&controls, id),
+            ControlValue::Bool(off),
+            "{id} did not read back off"
+        );
+        session
+            .set_control(id, ControlValue::Bool(on))
+            .unwrap_or_else(|e| panic!("{id}=on rejected: {e}"));
+        let controls = session.controls().expect("controls");
+        assert_eq!(
+            current(&controls, id),
+            ControlValue::Bool(on),
+            "{id} did not read back on"
+        );
+        println!("{id}: off/on read back");
+    }
+
+    let controls = session.controls().expect("controls");
+    if let Some(zoom) = controls.iter().find(|c| c.id == "zoom_digital") {
+        if let Some(range) = &zoom.range {
+            if range.max > range.min {
+                let target = if (range.max - 1.0).abs() > 0.1 {
+                    1.0
+                } else {
+                    (range.min + range.max) / 2.0
+                };
+                session
+                    .set_control("zoom_digital", ControlValue::Float(target))
+                    .unwrap_or_else(|e| panic!("zoom {target} rejected: {e}"));
+                let got = current(&session.controls().expect("controls"), "zoom_digital");
+                match got {
+                    ControlValue::Float(v) => assert!(
+                        (v - target).abs() < 0.02,
+                        "zoom read back {v}, wanted {target}"
+                    ),
+                    other => panic!("zoom read back as {other}"),
+                }
+                println!("zoom_digital: set {target} and read back");
+                if (range.min - 1.0).abs() < f64::EPSILON || range.min <= 1.0 {
+                    session
+                        .set_control("zoom_digital", ControlValue::Float(1.0))
+                        .ok();
+                }
+            } else {
+                println!("zoom_digital: fixed at {target}", target = range.min);
+            }
+        }
+    }
+
+    let controls = session.controls().expect("controls");
+    if let Some(bias) = controls.iter().find(|c| c.id == "exposure_target_bias") {
+        if let Some(range) = &bias.range {
+            if range.max <= range.min {
+                println!("exposure_target_bias: fixed at {}; skipped", range.min);
+            } else {
+                let target: f64 = if range.min < 0.0 {
+                    -0.5
+                } else if range.max > 0.0 {
+                    0.5
+                } else {
+                    0.0
+                };
+                let target = target.clamp(range.min, range.max);
+                session
+                    .set_control("exposure_target_bias", ControlValue::Float(target))
+                    .unwrap_or_else(|e| panic!("bias {target} rejected: {e}"));
+                let got = current(
+                    &session.controls().expect("controls"),
+                    "exposure_target_bias",
+                );
+                match got {
+                    ControlValue::Float(v) => assert!(
+                        (v - target).abs() < 0.15,
+                        "bias read back {v}, wanted {target}"
+                    ),
+                    other => panic!("bias read back as {other}"),
+                }
+                println!("exposure_target_bias: set {target} and read back");
+                session
+                    .set_control("exposure_target_bias", ControlValue::Float(0.0))
+                    .ok();
+            }
+        }
+    }
+
+    let controls = session.controls().expect("controls");
+    if let Some(focus) = controls.iter().find(|c| c.id == "focus_manual") {
+        if focus.manual_supported && focus.range.is_some() {
+            let target = 0.5;
+            session
+                .set_control("focus_manual", ControlValue::Float(target))
+                .unwrap_or_else(|e| panic!("focus_manual {target} rejected: {e}"));
+            let got = current(&session.controls().expect("controls"), "focus_manual");
+            match got {
+                ControlValue::Float(v) => assert!(
+                    (v - target).abs() < 0.06,
+                    "focus_manual read back {v}, wanted {target}"
+                ),
+                other => panic!("focus_manual read back as {other}"),
+            }
+            println!("focus_manual: set {target} and read back");
+        } else {
+            println!("focus_manual: not manually supported; selector guard covered it");
+        }
+    }
+
+    session
+        .set_control("focus_auto", ControlValue::Bool(true))
+        .ok();
+    session.close().ok();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn manual_controls_write_and_read_back() {
+    let backend = NokhwaBackend::new();
+    let cameras = backend.list().expect("enumerate");
+    assert!(!cameras.is_empty(), "no cameras found");
+    for cam in &cameras {
+        println!("--- {} ---", cam.human_name);
+        exercise_manual_controls(&backend, cam);
+    }
 }
 
 /// Regression guard for Objective-C ownership (plan §2.4): every open,

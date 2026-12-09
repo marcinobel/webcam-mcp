@@ -69,10 +69,6 @@ impl CaptureDir {
         Ok(Self { root })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     /// Write a full-resolution PNG. `stem` is a file-stem only — separators,
     /// `..`, and leading dots are rejected (`invalid_param`). The write goes
     /// through a temp file + rename so a pre-existing symlink at the target

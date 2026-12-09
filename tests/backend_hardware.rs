@@ -362,6 +362,41 @@ fn diagnostics() {
     println!("nokhwa_check() = {}", nokhwa::nokhwa_check());
 }
 
+/// Plan §4.4: the registry moves a session between blocking threads (open on
+/// one, capture on another) under the per-camera reservation. Prove the
+/// `Send` claim with a real device.
+#[test]
+#[ignore]
+fn session_moves_between_blocking_threads() {
+    let backend = std::sync::Arc::new(NokhwaBackend::new());
+    let cameras = backend.list().expect("enumerate");
+    let cam = cameras
+        .iter()
+        .find(|c| c.human_name.to_lowercase().contains("s600"))
+        .expect("S600 present")
+        .clone();
+
+    let mut session = {
+        let backend = backend.clone();
+        let cam = cam.clone();
+        std::thread::spawn(move || backend.open(&cam, None).expect("open on thread A"))
+            .join()
+            .expect("open thread")
+    };
+    let frame = std::thread::spawn(move || {
+        let frame = session.grab().expect("grab on thread B");
+        session.close().ok();
+        frame
+    })
+    .join()
+    .expect("capture thread");
+    assert!(frame.width > 0 && frame.height > 0);
+    println!(
+        "session moved A→B and captured {}x{}",
+        frame.width, frame.height
+    );
+}
+
 /// Plan §2.6: external/older cameras omit parts of the manual-control API.
 /// Probe the optional selectors and prove `get_controls()` is safe on every
 /// attached camera (an unknown selector would abort, not error).

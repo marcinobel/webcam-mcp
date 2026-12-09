@@ -487,6 +487,12 @@ changed the design, plus one implementation limitation that remains:
   100-cycle open/format/close test keeps RSS flat (36 → 37 MB for the stdio server; see
   `vendor/README.md` and `tests/mcp_stdio.rs`).
 
+- **Test surface and `Send`.** `MockBackend` persists control values and a two-slot frame
+  FIFO across sessions and counts successful writes; a hardware test opens on one blocking
+  thread and captures on another. `nokhwa::Camera`'s `Send` (via `camera-sync-impl`) is
+  sound because the registry owns each session box and runs one operation at a time under
+  the per-camera reservation — the marker is not a licence for concurrent calls.
+
 - **Warm-path freshness is guaranteed within the configured budget (resolved).** The vendored
   capture queue is one slot, so `CameraSession::flush()` empties it with one raw read and the
   next `grab()` returns a newly delivered frame. The vendored bindings convert

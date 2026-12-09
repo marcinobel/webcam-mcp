@@ -10,6 +10,7 @@ use super::{
     ActiveFormat, CameraBackend, CameraDescriptor, CameraSession, Capabilities, ControlDescriptor,
     ControlValue, Error, FormatDescriptor, FormatRequest, Frame, Range, Result, ValueType,
 };
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 fn standard_formats() -> Vec<FormatDescriptor> {
@@ -129,6 +130,19 @@ pub struct MockSession {
     /// Shared across sessions from one `MockBackend` so registry tests can
     /// observe restore-on-close after the session object is dropped.
     pub ledger: Option<Arc<Mutex<MockLedger>>>,
+    /// Per-device state shared by every session from one backend: controls
+    /// persist across sessions and the queue carries real frames (plan §4.1).
+    pub shared: Option<Arc<Mutex<HashMap<u32, MockDeviceState>>>>,
+    pub device_index: u32,
+}
+
+/// Cross-session device state (plan §4.1): a two-slot frame FIFO and controls
+/// whose current values survive close/reopen.
+#[derive(Debug, Default)]
+pub struct MockDeviceState {
+    pub controls: Vec<ControlDescriptor>,
+    pub queue: VecDeque<Frame>,
+    pub write_count: usize,
 }
 
 /// Cross-session observations for registry tests.
@@ -159,6 +173,8 @@ impl MockSession {
             closed: false,
             control_writes: Vec::new(),
             ledger: None,
+            shared: None,
+            device_index: 0,
         }
     }
 }
@@ -172,6 +188,11 @@ impl CameraSession for MockSession {
         if self.fail_controls {
             return Err(Error::Backend("mock controls read failed".into()));
         }
+        if let Some(shared) = &self.shared {
+            if let Some(state) = shared.lock().unwrap().get(&self.device_index) {
+                return Ok(state.controls.clone());
+            }
+        }
         Ok(self.controls.clone())
     }
 
@@ -179,14 +200,18 @@ impl CameraSession for MockSession {
         if self.closed {
             return Err(Error::DeviceOffline("mock session closed".into()));
         }
-        let c = self
-            .controls
-            .iter_mut()
-            .find(|c| c.id == id)
-            .ok_or_else(|| Error::NotSupportedByCamera {
-                control: id.into(),
-                reason: "unknown control".into(),
-            })?;
+        let mut shared_guard = self.shared.as_ref().map(|shared| shared.lock().unwrap());
+        let mut state = shared_guard
+            .as_mut()
+            .and_then(|states| states.get_mut(&self.device_index));
+        let c = match state.as_deref_mut() {
+            Some(state) => state.controls.iter_mut().find(|c| c.id == id),
+            None => self.controls.iter_mut().find(|c| c.id == id),
+        }
+        .ok_or_else(|| Error::NotSupportedByCamera {
+            control: id.into(),
+            reason: "unknown control".into(),
+        })?;
         if !c.manual_supported && !c.auto_supported {
             return Err(Error::NotExposedByBackend { feature: id.into() });
         }
@@ -222,6 +247,9 @@ impl CameraSession for MockSession {
             }
         }
         c.current = Some(value.clone());
+        if let Some(state) = state {
+            state.write_count += 1;
+        }
         self.control_writes.push((id.to_string(), value.clone()));
         if let Some(ledger) = &self.ledger {
             ledger.lock().unwrap().writes.push((id.to_string(), value));
@@ -256,6 +284,16 @@ impl CameraSession for MockSession {
             return Err(Error::GrabTimeout);
         }
         self.grab_count += 1;
+        if let Some(shared) = &self.shared {
+            let queued = shared
+                .lock()
+                .unwrap()
+                .get_mut(&self.device_index)
+                .and_then(|state| state.queue.pop_front());
+            if let Some(frame) = queued {
+                return Ok(frame);
+            }
+        }
         let (width, height) = self
             .frame_size
             .unwrap_or((self.format.width, self.format.height));
@@ -268,17 +306,32 @@ impl CameraSession for MockSession {
         if let Some(delay) = self.flush_delay {
             std::thread::sleep(delay);
         }
+        if let Some(shared) = &self.shared {
+            if let Some(state) = shared.lock().unwrap().get_mut(&self.device_index) {
+                // One-slot semantics at the consumer: a flush discards every
+                // queued frame, and the next grab is newly delivered.
+                state.queue.clear();
+            }
+            self.grab_count += 1;
+            return Ok(());
+        }
         self.grab().map(|_| ())
     }
 
     fn close(&mut self) -> Result<()> {
         self.closed = true;
-        if let Some(ledger) = &self.ledger {
-            ledger
+        let controls = if let Some(shared) = &self.shared {
+            shared
                 .lock()
                 .unwrap()
-                .closed_controls
-                .push(self.controls.clone());
+                .get(&self.device_index)
+                .map(|state| state.controls.clone())
+                .unwrap_or_else(|| self.controls.clone())
+        } else {
+            self.controls.clone()
+        };
+        if let Some(ledger) = &self.ledger {
+            ledger.lock().unwrap().closed_controls.push(controls);
         }
         Ok(())
     }
@@ -306,6 +359,8 @@ pub struct MockBackend {
     pub open_count: Arc<Mutex<usize>>,
     /// Shared observations across every session this backend opens.
     pub ledger: Arc<Mutex<MockLedger>>,
+    /// Per-device shared state (persisted controls + two-slot FIFO).
+    pub device_states: Arc<Mutex<HashMap<u32, MockDeviceState>>>,
 }
 
 impl MockBackend {
@@ -336,7 +391,31 @@ impl MockBackend {
             grab_failures_on_open: 0,
             open_count: Arc::new(Mutex::new(0)),
             ledger: Arc::new(Mutex::new(MockLedger::default())),
+            device_states: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Seed the two-slot queue with a frame the next `grab()` will return.
+    pub fn enqueue_frame(&self, index: u32, frame: Frame) {
+        let mut states = self.device_states.lock().unwrap();
+        let state = states.entry(index).or_insert_with(|| MockDeviceState {
+            controls: standard_controls(),
+            ..Default::default()
+        });
+        if state.queue.len() >= 2 {
+            state.queue.pop_front();
+        }
+        state.queue.push_back(frame);
+    }
+
+    /// Successful control writes recorded on the shared device state.
+    pub fn write_count(&self, index: u32) -> usize {
+        self.device_states
+            .lock()
+            .unwrap()
+            .get(&index)
+            .map(|state| state.write_count)
+            .unwrap_or(0)
     }
 }
 
@@ -400,6 +479,18 @@ impl CameraBackend for MockBackend {
         session.grab_failures_left = self.grab_failures_on_open;
         session.reject_control = self.reject_control_on_open.lock().unwrap().clone();
         session.ledger = Some(self.ledger.clone());
+        {
+            let mut states = self.device_states.lock().unwrap();
+            states.entry(_d.index).or_insert_with(|| MockDeviceState {
+                controls: standard_controls(),
+                ..Default::default()
+            });
+        }
+        session.shared = Some(self.device_states.clone());
+        session.device_index = _d.index;
+        if let Some(state) = self.device_states.lock().unwrap().get(&_d.index) {
+            session.controls = state.controls.clone();
+        }
         Ok(Box::new(session))
     }
 }
@@ -430,5 +521,60 @@ mod tests {
         assert_eq!(unknown.code(), "not_supported_by_camera");
         let read_only = s.set_control("iso", ControlValue::Int(200)).unwrap_err();
         assert_eq!(read_only.code(), "not_exposed_by_backend");
+    }
+
+    #[test]
+    fn controls_persist_across_sessions() {
+        let backend = MockBackend::new();
+        let device = backend.descriptors[1].clone();
+        let mut first = backend.open(&device, None).unwrap();
+        first
+            .set_control("brightness", ControlValue::Int(70))
+            .unwrap();
+        drop(first);
+
+        let second = backend.open(&device, None).unwrap();
+        let brightness = second
+            .controls()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "brightness")
+            .expect("brightness");
+        assert_eq!(brightness.current, Some(ControlValue::Int(70)));
+        assert_eq!(backend.write_count(device.index), 1);
+    }
+
+    #[test]
+    fn flush_drains_the_two_slot_queue() {
+        let backend = MockBackend::new();
+        let device = backend.descriptors[1].clone();
+        let mut queued = synthetic_frame(32, 24);
+        queued.timestamp = Some(std::time::Instant::now());
+        backend.enqueue_frame(device.index, queued.clone());
+        backend.enqueue_frame(device.index, queued);
+
+        let mut session = backend.open(&device, None).unwrap();
+        session.flush().unwrap();
+        let frame = session.grab().unwrap();
+        assert_eq!(
+            (frame.width, frame.height),
+            (64, 48),
+            "flush must discard the queued 32x24 frames"
+        );
+        assert!(
+            frame.timestamp.is_none(),
+            "a fresh frame, not one of the queued frames"
+        );
+    }
+
+    #[test]
+    fn rejected_write_does_not_increment_the_counter() {
+        let backend = MockBackend::new();
+        let device = backend.descriptors[1].clone();
+        let mut session = backend.open(&device, None).unwrap();
+        assert!(session
+            .set_control("brightness", ControlValue::Int(200))
+            .is_err());
+        assert_eq!(backend.write_count(device.index), 0);
     }
 }

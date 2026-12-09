@@ -69,6 +69,9 @@ research/proof layer.
 
 ### Build
 
+Rust 1.88 or newer (`rust-version` in `Cargo.toml`). macOS 14+ for the
+AVFoundation backend.
+
 ```bash
 cargo build --release
 # binary: target/release/webcam-mcp
@@ -110,7 +113,9 @@ npx @modelcontextprotocol/inspector target/release/webcam-mcp
 | `close_camera` | Close a warm session (idempotent) |
 
 Every tool declares an `outputSchema` and returns `structuredContent` with a mirrored
-text block; `capture_photo` additionally returns the inline image.
+text block; `capture_photo` additionally returns the inline image. Failures are
+`isError: true` text blocks carrying `{error: {code, message}}` and no
+`structuredContent`, so an error can never violate the tool's success schema.
 
 ### CLI
 

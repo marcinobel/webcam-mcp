@@ -48,8 +48,16 @@ impl McpClient {
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    let _ = tx.send(v);
+                // stdout is the MCP channel. Anything that is not JSON-RPC is
+                // a bug (a stray print/log); surface it in `request` instead
+                // of silently dropping it (plan §4.2).
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(v) => {
+                        let _ = tx.send(v);
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Value::String(line));
+                    }
                 }
             }
         });
@@ -81,6 +89,9 @@ impl McpClient {
                 .rx
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("no response to {method} (id {id})"));
+            if let Value::String(line) = &msg {
+                panic!("non-JSON line on server stdout: {line}");
+            }
             if msg.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = msg.get("error") {
                     panic!("{method} failed: {err}");
@@ -169,7 +180,11 @@ fn mcp_stdio_handshake_lists_six_tools_and_captures() {
     let sc = structured(&result);
     assert_eq!(sc["camera"], S600_A);
     assert_eq!(sc["warm"], false, "fresh server session must be cold");
-    assert!(sc["settle_ms_used"].as_u64().unwrap() >= 500);
+    // Cold path: settle_ms + the documented 1 s post-lock delay.
+    assert!(
+        sc["settle_ms_used"].as_u64().unwrap() >= 1500,
+        "cold capture with exposure lock must include the 1 s lock delay"
+    );
     assert!(sc["actual_width"].as_u64().unwrap() > 0);
     assert!(!sc["fourcc"].as_str().unwrap().is_empty());
     let content = result["content"].as_array().expect("content array");
@@ -180,6 +195,18 @@ fn mcp_stdio_handshake_lists_six_tools_and_captures() {
         "handshake+capture OK: {} {}x{}@{} settle={}ms",
         sc["camera"], sc["actual_width"], sc["actual_height"], sc["fps"], sc["settle_ms_used"]
     );
+}
+
+#[test]
+#[ignore]
+fn server_stdout_is_json_only() {
+    let mut client = McpClient::spawn("stdout");
+    client.init();
+    let _ = client.call("list_cameras", json!({}));
+    let _ = client.call("open_camera", json!({"camera": S600_A, "settle_ms": 100}));
+    // `request` panics on any non-JSON stdout line, so reaching this point is
+    // the assertion (plan §4.2).
+    println!("stdout stayed JSON-RPC only across initialize/list/open");
 }
 
 #[test]
@@ -198,7 +225,7 @@ fn warm_switching_three_cameras_and_settings_roundtrip() {
     for camera in [S600_A, S600_B, BUILTIN] {
         let r = client.call(
             "capture_photo",
-            json!({"camera": camera, "save": false, "max_inline_width": 320, "settle_ms": 300}),
+            json!({"camera": camera, "save": false, "max_inline_width": 320, "settle_ms": 300, "lock_exposure": false}),
         );
         let sc = structured(&r);
         assert_eq!(sc["camera"], camera, "capture returned the wrong camera");
@@ -280,7 +307,7 @@ fn repeated_format_request_stays_warm() {
 
     let first = client.call(
         "capture_photo",
-        json!({"camera": S600_A, "format": format, "settle_ms": 500, "save": false, "max_inline_width": 64}),
+        json!({"camera": S600_A, "format": format, "settle_ms": 500, "save": false, "max_inline_width": 64, "lock_exposure": false}),
     );
     let sc = structured(&first);
     assert_eq!(sc["warm"], false, "first format request must be cold");
@@ -288,7 +315,7 @@ fn repeated_format_request_stays_warm() {
 
     let second = client.call(
         "capture_photo",
-        json!({"camera": S600_A, "format": format, "settle_ms": 500, "save": false, "max_inline_width": 64}),
+        json!({"camera": S600_A, "format": format, "settle_ms": 500, "save": false, "max_inline_width": 64, "lock_exposure": false}),
     );
     let sc = structured(&second);
     assert_eq!(sc["warm"], true, "repeated format request must stay warm");

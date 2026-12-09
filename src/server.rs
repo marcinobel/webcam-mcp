@@ -4,8 +4,9 @@
 //! - Every tool declares an `outputSchema` (from `tools::schema`) and returns
 //!   `structuredContent` with a mirrored text block; `capture_photo` adds the
 //!   inline image.
-//! - Device failures come back as `structuredContent` with `is_error: true`
-//!   carrying `{error: {code, message}}` — the single §4 vocabulary.
+//! - Device failures come back as an `isError: true` text block carrying
+//!   `{error: {code, message}}` — the single §4 vocabulary. Errors carry no
+//!   `structuredContent`, so they never violate a tool's success schema.
 //! - stdout is the MCP stdio channel: `tracing` goes to stderr only.
 
 use crate::audit::{AuditLog, CaptureAudit};
@@ -115,9 +116,10 @@ fn ok_json<T: serde::Serialize>(value: T) -> CallToolResult {
 }
 
 fn tool_error(e: &Error) -> CallToolResult {
-    CallToolResult::structured_error(serde_json::json!({
+    let payload = serde_json::json!({
         "error": { "code": e.code(), "message": e.to_string() }
-    }))
+    });
+    CallToolResult::error(vec![ContentBlock::text(payload.to_string())])
 }
 
 #[tool_router]
@@ -754,8 +756,16 @@ mod tests {
             .capture_photo(Parameters(capture_args("does-not-exist")))
             .await;
         assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.expect("structuredContent");
-        assert_eq!(structured["error"]["code"], "not_found");
+        assert!(
+            result.structured_content.is_none(),
+            "an error must not carry success-schema structuredContent"
+        );
+        let text = match result.content.first() {
+            Some(ContentBlock::Text(t)) => t.text.clone(),
+            other => panic!("expected a text error block, got {other:?}"),
+        };
+        let payload: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(payload["error"]["code"], "not_found");
     }
 
     #[tokio::test]

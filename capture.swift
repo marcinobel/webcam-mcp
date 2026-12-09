@@ -1,11 +1,17 @@
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import CoreImage
 import ImageIO
 import Foundation
 
 let args = CommandLine.arguments
 let outPath = args.count > 1 ? args[1] : NSTemporaryDirectory() + "wall-4k-avf.png"
+
+func fourcc(_ v: UInt32) -> String {
+    let b = [UInt8((v >> 24) & 0xff), UInt8((v >> 16) & 0xff), UInt8((v >> 8) & 0xff), UInt8(v & 0xff)]
+    return String(bytes: b, encoding: .ascii) ?? "\(v)"
+}
 
 guard let dev = AVCaptureDevice.DiscoverySession(
     deviceTypes: [.external, .builtInWideAngleCamera],
@@ -55,9 +61,28 @@ print("session running")
 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
     do {
         try dev.lockForConfiguration()
-        for f in dev.formats {
+        // Prefer 4K bi-planar 420v at 30 fps: the capture pipeline labels
+        // 420v/420f as YUYV, and packed yuvs can carry row padding. Fall back
+        // to any 4K format if the exact one is absent.
+        let target = dev.formats.first(where: { f in
             let dim = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-            if dim.width == 3840 { dev.activeFormat = f }
+            let subtype = f.formatDescription.mediaSubType.rawValue
+            let is420v = subtype == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                || subtype == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            let supports30 = f.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= 30 && $0.maxFrameRate >= 30
+            }
+            return dim.width == 3840 && dim.height == 2160 && is420v && supports30
+        }) ?? dev.formats.first(where: {
+            let dim = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
+            return dim.width == 3840 && dim.height == 2160
+        })
+        if let f = target {
+            dev.activeFormat = f
+            let dim = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            let fps = f.videoSupportedFrameRateRanges
+                .map { "\($0.minFrameRate)-\($0.maxFrameRate)" }.joined(separator: ",")
+            print("t+1s: chose \(dim.width)x\(dim.height) fourcc=\(fourcc(f.formatDescription.mediaSubType.rawValue)) fps=[\(fps)]")
         }
         if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
         if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }

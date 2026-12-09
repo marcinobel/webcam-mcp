@@ -730,12 +730,6 @@ impl Registry {
         out
     }
 
-    /// Pre-warm a session (open on demand). Returns the active format and
-    /// whether the session was already warm.
-    pub async fn open(&self, reference: &str) -> Result<(ActiveFormat, bool)> {
-        self.capture(reference, |s, _| s.active_format()).await
-    }
-
     /// Current format + full control state for a camera.
     pub async fn settings(
         &self,

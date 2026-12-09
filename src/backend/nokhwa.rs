@@ -928,8 +928,13 @@ impl NokhwaSession {
     }
 }
 
-// The registry + spawn_blocking model requires Send (plan §5); this only
-// compiles because `camera-sync-impl` provides the impl (nokhwa camera.rs:581).
+// SAFETY: `nokhwa::Camera` is `!Send` by default because an AVFoundation
+// capture session is thread-affine. The registry never touches a session from
+// two threads at once: it owns each `Box<dyn CameraSession + Send>` in a
+// registry entry and runs every operation under the per-camera reservation, so
+// the box is moved between blocking threads only while no operation is in
+// flight. `camera-sync-impl` removes the marker; the exclusivity is what makes
+// the move sound (plan §5). This assert fails to compile if the feature is lost.
 const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<NokhwaSession>();

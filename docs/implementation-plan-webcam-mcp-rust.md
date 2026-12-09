@@ -261,14 +261,18 @@ Ported and parameterized from `capture.swift`'s proven timings (+1 s format swit
 start, +4.5 s exposure lock, +5.5 s grab).
 
 **Cold path** (after open or format change):
-1. **Convergence**: discard frames until `settle_ms` elapsed (default **4500 ms** — covers
-   session start, AF/AE convergence, and the proven +4.5 s lock point; the earlier 1500 ms
-   default contradicted this section's own evidence). Do **not** rely on nokhwa draining stale
-   buffers (§2); a backend-provided timestamp is a freshness bonus where available, never
-   load-bearing.
+1. **Re-enter auto, then converge**: set continuous AF/AE (and WB unless the request or
+   persisted profile pins it) before the discard loop, so a session that still carries the
+   previous shot's exposure lock can converge. Discard frames until `settle_ms` elapsed
+   (default **4500 ms** — covers session start, AF/AE convergence, and the proven +4.5 s lock
+   point; the earlier 1500 ms default contradicted this section's own evidence). The vendored
+   queue holds one frame, so one raw `flush()` empties it; a backend-provided PTS is checked
+   against `max_frame_age` and a stale frame is rejected (`stale_frame`), not returned.
 2. **Exposure lock** (default on for stills): set exposure mode locked where supported
    (macOS: `exposureMode = .locked`) so AE cannot drift between converge and grab; report
-   `exposure_locked: true/false` + reason if unsupported.
+   `exposure_locked: true/false` + reason if unsupported. A cold capture that does not ask
+   for a lock but finds the camera still locked reports
+   `"already locked; no auto convergence"`.
 3. **Post-lock delay**: wait `lock_delay_ms` (default **1000 ms**) so AE settles into the lock
    before the shot — the proven recipe leaves ~1 s between lock and grab.
 4. **Grab**: up to 3 attempts (initial + 2 retries) on empty/stale buffer. The timeout is a
@@ -279,13 +283,15 @@ start, +4.5 s exposure lock, +5.5 s grab).
    `grab_timeout` rather than pretended to be hard.
 
 **Warm path** (session **settled**, format unchanged, no effective focus/exposure/zoom/WB
-control change): skip the step-1 discard loop and keep the existing exposure lock. A raw
-`flush()` pops one queued frame without converting it, then one converted `grab()` returns the
-next queued frame. `settle_ms_used` reports the flush + grab actually spent (~75 ms at 1080p),
-which is what makes Goal 2's fast switching measurable. A session opened by a settings read is
-not settled and takes the cold path; see §5. **Known limitation:** the queue is a two-slot
-FIFO and `flush()` does not drain it, so after a long idle the grab can return the second
-queued (stale) frame — see §13.
+control change): skip the step-1 discard loop and keep the existing exposure lock. The
+vendored queue holds one frame, so one raw `flush()` empties it; one converted `grab()`
+returns the next delivered frame. Its PTS age is checked against `max_frame_age` (500 ms)
+and a stale frame is retried, then rejected with `stale_frame`. `settle_ms_used` reports the
+flush + grab actually spent (~75–110 ms at 1080p), which is what makes Goal 2's fast
+switching measurable. A session opened by a settings read is not settled and takes the cold
+path; see §5. `open_camera` pre-warm re-enters auto modes to converge, then restores the
+modes it found, so a prior exposure lock stays locked and the next warm capture does not pay
+the post-lock delay.
 
 Every capture reports `settle_ms_used`, whether lock applied, and the actual delivered format
 (the device is the source of truth — `capture.swift` proved sessions reset `activeFormat`).
@@ -432,9 +438,9 @@ changed the design, plus one implementation limitation that remains:
   could raise. `objc` is a direct dependency on macOS.
 - **The frame queue is unbounded.** A warm session accumulates 1080p frames at ~130 MB/s
   while idle, i.e. gigabytes per minute. `nokhwa` and `nokhwa-bindings-macos` are vendored
-  with a two-slot queue and a non-blocking send (`vendor/README.md`); an idle-RSS regression
-  test guards it. The cold path flushes before the shot (nokhwa's `frame()` returns the oldest
-  queued frame); the current one-frame flush caveat is in the limitation below.
+  with a one-slot queue and a non-blocking send (`vendor/README.md`); an idle-RSS regression
+  test guards it. The one-slot flush before every grab empties the queue, so the next frame
+  is newly delivered.
 - **The session preset overrides the requested format.** `AVCaptureSession` applies its
   default preset (1080p) at `commitConfiguration`, silently undoing an `activeFormat` set
   before the session starts — every capture came back 1920x1080 even for a 640x480 request,
@@ -443,13 +449,13 @@ changed the design, plus one implementation limitation that remains:
   recipe). `active_format()` reads the device, so responses state what actually runs; the
   reported `fps` comes from `activeVideoMinFrameDuration`, not the advertised range maximum.
 
-- **Warm-path freshness is not fully guaranteed (known limitation).** `CameraSession::flush()`
-  uses the vendored `frame_raw()`, which pops one queued frame but does not drain the two-slot
-  FIFO. After a long idle both slots hold old frames, so the following `grab()` can return the
-  second queued (stale) frame; the cold path has the same risk after its post-lock delay. The
-  one-flush path is what keeps warm captures at ~75 ms; the fix is to drain the queue in
-  `flush()` (a non-blocking `try_recv` loop in the vendored backend) or to use the draining
-  `frame()` path. Track this before relying on warm captures after long idles.
+- **Warm-path freshness is guaranteed within the configured budget (resolved).** The vendored
+  capture queue is one slot, so `CameraSession::flush()` empties it with one raw read and the
+  next `grab()` returns a newly delivered frame. The vendored bindings convert
+  `Buffer::capture_timestamp()` to a wall-clock instant; the pipeline rejects a frame older
+  than `SettleConfig::max_frame_age` (500 ms, measured USB delivery latency is ~130–200 ms)
+  with the stable `stale_frame` code after a small retry budget. `capture_photo` also reports
+  `frame_age_ms` so a client can see the freshness of a successful shot.
 
 Wire-shape deviations from the original §6 sketch, kept because they are simpler for clients:
 `status` serializes lowercase (`open`/`closed`/`offline`); `capture_photo.controls_applied` is

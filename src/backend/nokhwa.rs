@@ -26,7 +26,7 @@ use nokhwa::utils::{
 use nokhwa::{nokhwa_check, nokhwa_initialize, query, Camera, NokhwaError};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Preferred pixel formats for requests (order matters: cheapest decode first).
 const WANTED_FORMATS: &[FrameFormat] = &[
@@ -920,6 +920,18 @@ impl CameraSession for NokhwaSession {
             Err(e) => return Err(e),
         };
         let res = buf.resolution();
+        // The vendored bindings convert the sample buffer's PTS to a Unix
+        // wall-clock duration, so the wrapper can compute the frame's real age
+        // instead of stamping decode time.
+        let captured_at = buf
+            .capture_timestamp()
+            .and_then(|ts| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|now| now.saturating_sub(ts))
+            })
+            .and_then(|age| Instant::now().checked_sub(age));
         let (rgb, width, height) = frame_to_rgb(
             buf.buffer(),
             res.width_x,
@@ -931,14 +943,13 @@ impl CameraSession for NokhwaSession {
             width,
             height,
             captured_at: Instant::now(),
-            // nokhwa exposes a media timestamp (Duration since stream start),
-            // not a wall-clock instant — freshness uses captured_at (plan §4).
-            timestamp: None,
+            timestamp: captured_at,
         })
     }
 
     fn flush(&mut self) -> Result<()> {
-        // Raw read: discard the queued frame without paying for RGB conversion.
+        // The vendored queue is one slot; one raw read empties it without
+        // paying for RGB conversion.
         self.cam()?.frame_raw().map(|_| ()).map_err(map_err)
     }
 

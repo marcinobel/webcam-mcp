@@ -86,9 +86,11 @@ impl AVFoundationCaptureDevice {
             })?;
 
         // Patched by webcam-mcp: an unbounded queue grows at 30-60 fps while a
-        // warm session is idle (~130 MB/s for 1080p YUYV). Two slots are enough
-        // for recv+drain consumers; the producer drops frames when full.
-        let (send, recv) = flume::bounded(2);
+        // warm session is idle (~130 MB/s for 1080p YUYV). One slot is enough:
+        // `frame()` receives then drains, and a one-frame flush leaves the
+        // queue empty so the next grab is newly delivered. The producer drops
+        // frames when full.
+        let (send, recv) = flume::bounded(1);
         Ok(AVFoundationCaptureDevice {
             device,
             dev_input: None,

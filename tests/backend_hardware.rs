@@ -8,7 +8,8 @@
 use std::collections::HashSet;
 use std::time::Instant;
 use webcam_mcp::backend::nokhwa::NokhwaBackend;
-use webcam_mcp::backend::{CameraBackend, FormatRequest};
+use webcam_mcp::backend::{CameraBackend, ControlValue, FormatRequest};
+use webcam_mcp::pipeline::{self, CaptureRequest, SettleConfig};
 
 #[test]
 #[ignore]
@@ -117,6 +118,56 @@ fn grab_single_frame() {
     let png = webcam_mcp::imageio::encode_png(&frame).expect("encode png");
     std::fs::write("/tmp/webcam-mcp-proof-s600.png", &png).expect("write png");
     println!("Wrote /tmp/webcam-mcp-proof-s600.png ({} bytes)", png.len());
+    session.close().ok();
+}
+
+#[test]
+#[ignore]
+fn cold_capture_reenables_auto_exposure() {
+    let backend = NokhwaBackend::new();
+    let cameras = backend.list().expect("enumerate");
+    let cam = cameras
+        .iter()
+        .find(|c| c.human_name.to_lowercase().contains("s600"))
+        .expect("S600 present");
+    let fmt = FormatRequest {
+        width: Some(640),
+        height: Some(480),
+        fps: None,
+        fourcc: None,
+    };
+    let mut session = backend.open(cam, Some(&fmt)).expect("open camera");
+    session
+        .set_control("exposure_auto", ControlValue::Bool(false))
+        .expect("lock exposure before the cold capture");
+
+    let cfg = SettleConfig {
+        settle_ms: 300,
+        lock_delay_ms: 0,
+        ..Default::default()
+    };
+    let req = CaptureRequest {
+        lock_exposure: false,
+        ..Default::default()
+    };
+    let out = pipeline::run_capture(session.as_mut(), false, &req, &cfg).expect("cold capture");
+    assert!(!out.warm, "a fresh session must take the cold path");
+    assert!(
+        !out.exposure_locked,
+        "cold path must re-enter auto exposure: {out:?}"
+    );
+    assert!(out.exposure_lock_reason.is_none());
+
+    let controls = session.controls().expect("controls after capture");
+    let exposure_auto = controls
+        .iter()
+        .find(|c| c.id == "exposure_auto")
+        .and_then(|c| c.current.clone());
+    assert_eq!(exposure_auto, Some(ControlValue::Bool(true)));
+    println!(
+        "cold capture re-entered auto exposure; settle={}ms frame={}x{}",
+        out.settle_ms_used, out.frame.width, out.frame.height
+    );
     session.close().ok();
 }
 

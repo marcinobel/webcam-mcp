@@ -50,6 +50,9 @@ pub enum Error {
     /// Cooperative deadline elapsed waiting for a fresh frame (plan §7 step 4).
     #[error("timed out waiting for a fresh frame")]
     GrabTimeout,
+    /// The frame delivered by the device is older than the freshness budget.
+    #[error("device delivered a stale frame")]
+    StaleFrame,
     /// macOS TCC camera permission denied for the responsible process (plan §8).
     #[error("macOS camera permission (TCC) denied for this process")]
     TccDenied,
@@ -70,6 +73,7 @@ impl Error {
             Error::DeviceOffline(_) => "device_offline",
             Error::DeviceBusy(_) => "device_busy",
             Error::GrabTimeout => "grab_timeout",
+            Error::StaleFrame => "stale_frame",
             Error::TccDenied => "tcc_denied",
             Error::Backend(_) => "backend_error",
         }
@@ -173,9 +177,10 @@ pub struct CameraDescriptor {
 
 /// One captured frame.
 ///
-/// `timestamp` is set only where the backend provides a real PTS (plan §4:
-/// nokhwa's `Buffer` documents none — freshness falls back to `captured_at`
-/// elapsed-time + frame-count). `captured_at` is always stamped by the wrapper.
+/// `timestamp` is the wall-clock capture instant where the backend provides a
+/// real PTS (the vendored macOS bindings do); `captured_at` is always the
+/// wrapper's decode time. The pipeline rejects frames whose `timestamp` is
+/// older than `SettleConfig::max_frame_age`.
 #[derive(Debug, Clone)]
 pub struct Frame {
     /// RGB24, row-major, `width * height * 3` bytes.
@@ -259,8 +264,9 @@ pub trait CameraSession: Send {
     /// Blocking grab. The pipeline (plan §7) owns retry/deadline policy around
     /// this call; implementations may do minimal per-call retries.
     fn grab(&mut self) -> Result<Frame>;
-    /// Discard queued frames without converting them, so the next `grab`
-    /// returns a newly delivered frame. Default: one grab.
+    /// Discard queued frames without converting them. The macOS queue holds
+    /// one frame, so one raw read empties it and the next `grab` returns a
+    /// newly delivered frame. Default: one grab.
     fn flush(&mut self) -> Result<()> {
         self.grab().map(|_| ())
     }

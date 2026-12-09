@@ -110,7 +110,22 @@ pub struct MockSession {
     /// exercises the §7 step-4 retry path.
     pub grab_failures_left: usize,
     pub grab_count: usize,
+    /// When set, every returned frame claims this age (for stale-frame tests).
+    pub stale_by: Option<std::time::Duration>,
     pub closed: bool,
+    /// Successful `set_control` calls, in order (pipeline tests observe mode
+    /// re-entry and lock ordering).
+    pub control_writes: Vec<(String, ControlValue)>,
+    /// Shared across sessions from one `MockBackend` so registry tests can
+    /// observe restore-on-close after the session object is dropped.
+    pub ledger: Option<Arc<Mutex<MockLedger>>>,
+}
+
+/// Cross-session observations for registry tests.
+#[derive(Debug, Default)]
+pub struct MockLedger {
+    pub writes: Vec<(String, ControlValue)>,
+    pub closed_controls: Vec<Vec<ControlDescriptor>>,
 }
 
 impl MockSession {
@@ -125,7 +140,10 @@ impl MockSession {
             controls: standard_controls(),
             grab_failures_left: 0,
             grab_count: 0,
+            stale_by: None,
             closed: false,
+            control_writes: Vec::new(),
+            ledger: None,
         }
     }
 }
@@ -179,7 +197,11 @@ impl CameraSession for MockSession {
                 }
             }
         }
-        c.current = Some(value);
+        c.current = Some(value.clone());
+        self.control_writes.push((id.to_string(), value.clone()));
+        if let Some(ledger) = &self.ledger {
+            ledger.lock().unwrap().writes.push((id.to_string(), value));
+        }
         Ok(())
     }
 
@@ -210,11 +232,20 @@ impl CameraSession for MockSession {
             return Err(Error::GrabTimeout);
         }
         self.grab_count += 1;
-        Ok(synthetic_frame(self.format.width, self.format.height))
+        let mut frame = synthetic_frame(self.format.width, self.format.height);
+        frame.timestamp = self.stale_by.map(|age| std::time::Instant::now() - age);
+        Ok(frame)
     }
 
     fn close(&mut self) -> Result<()> {
         self.closed = true;
+        if let Some(ledger) = &self.ledger {
+            ledger
+                .lock()
+                .unwrap()
+                .closed_controls
+                .push(self.controls.clone());
+        }
         Ok(())
     }
 }
@@ -227,6 +258,8 @@ pub struct MockBackend {
     /// Seed value for `MockSession::grab_failures_left` on every new session.
     pub grab_failures_on_open: usize,
     pub open_count: Arc<Mutex<usize>>,
+    /// Shared observations across every session this backend opens.
+    pub ledger: Arc<Mutex<MockLedger>>,
 }
 
 impl MockBackend {
@@ -251,6 +284,7 @@ impl MockBackend {
             fail_open_with: None,
             grab_failures_on_open: 0,
             open_count: Arc::new(Mutex::new(0)),
+            ledger: Arc::new(Mutex::new(MockLedger::default())),
         }
     }
 }
@@ -300,6 +334,7 @@ impl CameraBackend for MockBackend {
             };
         }
         session.grab_failures_left = self.grab_failures_on_open;
+        session.ledger = Some(self.ledger.clone());
         Ok(Box::new(session))
     }
 }

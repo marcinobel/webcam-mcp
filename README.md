@@ -12,8 +12,9 @@ built-in camera**. Built 2026-12-09.
 P1 is built and tested: full suite green, three-camera 1080p captures, warm switching,
 settings round-trip, and the MCP stdio handshake. Open: physical unplug / real TCC denial,
 a 4K capture + settle measurement, and the 1080p/1440p-vs-4K sharpness comparison (needs a
-non-person target and user direction). Known limitation: after a long idle, a warm (or
-post-lock cold) capture can return the second queued frame — see plan §13. Design of record:
+non-person target and user direction). Capture freshness is enforced from the device PTS:
+the one-slot queue is drained before every grab, and a frame older than 500 ms is retried,
+then rejected as `stale_frame`. Design of record:
 `docs/implementation-plan-webcam-mcp-rust.md`; the research and handoff docs are historical.
 
 ## Files
@@ -135,19 +136,19 @@ The hardware suites share the physical cameras, so run them serially.
 
 ### Behavior notes
 
-- **Cold vs warm**: a cold capture converges for `settle_ms` (default 4500 ms), locks
-  exposure, waits `lock_delay_ms` (1000 ms), then grabs — expect 5–7 s end-to-end.
-  Warm captures (open **and settled**, format unchanged, no effective focus/exposure/
-  zoom/WB change) skip convergence: `settle_ms_used` covers a one-frame raw discard plus
-  one converted grab (typically ~75 ms at 1080p). That figure assumes exposure is already
-  locked; the first capture after `open_camera` can add `lock_delay_ms` (1 s) because
-  pre-warm does not lock. Pre-warm with `open_camera`. A settings read on a **closed**
-  camera opens the stream without converging it, so that session's next capture is cold;
-  a settings read on an already-settled session keeps it warm. Changing a settle-affecting
-  control invalidates warmth; resending its current value does not. Known limitation:
-  `flush` discards only one queued frame, so after a long idle a warm (or post-lock cold)
-  capture can return the second queued, stale frame — see plan §13; prefer `open_camera`
-  immediately before the shot after long idles until the queue-drain fix lands.
+- **Cold vs warm**: a cold capture re-enters continuous AF/AE (and WB unless pinned), converges
+  for `settle_ms` (default 4500 ms), locks exposure, waits `lock_delay_ms` (1000 ms), then
+  grabs — expect 5–7 s end-to-end. Warm captures (open **and settled**, format unchanged, no
+  effective focus/exposure/zoom/WB change) skip convergence: `settle_ms_used` covers a
+  one-frame raw discard plus one converted grab (typically ~75–110 ms at 1080p). That figure
+  assumes exposure is already locked; the first capture after `open_camera` can add
+  `lock_delay_ms` (1 s) because pre-warm converges in auto and restores the modes it found
+  rather than locking. Pre-warm with `open_camera`. A settings read on a **closed** camera
+  opens the stream without converging it, so that session's next capture is cold; a settings
+  read on an already-settled session keeps it warm. Changing a settle-affecting control
+  invalidates warmth; resending its current value does not. The one-slot queue is emptied
+  before every grab, and the device PTS is checked: a frame older than `max_frame_age`
+  (500 ms) is retried, then rejected as `stale_frame`; `capture_photo` reports `frame_age_ms`.
 - **macOS controls are reported by what the device really exposes**: mode controls map
   to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = not locked —
   continuous preferred, auto fallback; `false` = locked). Writable on the S600 class:

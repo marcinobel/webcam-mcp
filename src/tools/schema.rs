@@ -225,6 +225,8 @@ pub struct CapturePhotoOutput {
     pub fps: f64,
     /// Convergence time actually spent (small on warm captures).
     pub settle_ms_used: u64,
+    /// Age of the delivered frame from its device PTS, when available.
+    pub frame_age_ms: Option<u64>,
     /// True when an open session with an unchanged format was reused.
     pub warm: bool,
     pub exposure_locked: bool,
@@ -415,6 +417,7 @@ mod tests {
             fourcc: "MJPG".into(),
             fps: 30.0,
             settle_ms_used: 4500,
+            frame_age_ms: Some(42),
             warm: false,
             exposure_locked: true,
             exposure_lock_reason: None,

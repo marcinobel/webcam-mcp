@@ -210,6 +210,7 @@ async fn cmd_capture(
         },
         controls: Vec::new(),
         lock_exposure,
+        pinned_modes: app.registry.auto_modes_pinned(&summary.name).await,
     };
     let settle = SettleConfig {
         settle_ms,

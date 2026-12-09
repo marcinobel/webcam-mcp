@@ -26,6 +26,12 @@ pub struct SettleConfig {
     pub grab_budget: Duration,
     /// Grab retry attempts on `grab_timeout` (plan §7: 3).
     pub max_grab_retries: usize,
+    /// Reject a final frame whose capture PTS is older than this. USB webcams
+    /// deliver frames roughly 100–200 ms after capture, so 500 ms rejects
+    /// idle-queued frames without rejecting normal pipeline latency.
+    pub max_frame_age: Duration,
+    /// Retries after a stale final frame before returning `stale_frame`.
+    pub max_stale_retries: usize,
 }
 
 impl Default for SettleConfig {
@@ -35,6 +41,8 @@ impl Default for SettleConfig {
             lock_delay_ms: 1000,
             grab_budget: Duration::from_secs(5),
             max_grab_retries: 3,
+            max_frame_age: Duration::from_millis(500),
+            max_stale_retries: 2,
         }
     }
 }
@@ -46,6 +54,70 @@ pub struct CaptureRequest {
     /// Applied before settle (plan §6 canonical order).
     pub controls: Vec<(String, ControlValue)>,
     pub lock_exposure: bool,
+    /// Auto modes the caller/profile explicitly pins. The cold path does not
+    /// re-enable these; request controls that touch a mode pin it implicitly.
+    pub pinned_modes: Vec<String>,
+}
+
+/// Continuous modes re-entered before a cold settle (plan §7: converge in
+/// auto, then lock for the shot).
+pub const CONTINUOUS_MODES: [&str; 3] = ["focus_auto", "exposure_auto", "whitebalance_auto"];
+
+/// The continuous mode a control belongs to, if any. A manual focus/exposure/
+/// white-balance control pins its auto mode: re-enabling auto would fight the
+/// value the caller just set.
+pub fn auto_mode_for_control(id: &str) -> Option<&'static str> {
+    if id.starts_with("focus") {
+        Some("focus_auto")
+    } else if id.starts_with("exposure") {
+        Some("exposure_auto")
+    } else if id.starts_with("whitebalance") {
+        Some("whitebalance_auto")
+    } else {
+        None
+    }
+}
+
+/// Auto modes pinned by a set of control ids (request or persisted profile).
+pub fn pinned_auto_modes<'a, I>(ids: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut pinned: Vec<String> = Vec::new();
+    for id in ids {
+        if let Some(mode) = auto_mode_for_control(id) {
+            if !pinned.iter().any(|p| p == mode) {
+                pinned.push(mode.to_string());
+            }
+        }
+    }
+    pinned
+}
+
+fn effective_pinned_modes(req: &CaptureRequest) -> Vec<String> {
+    let mut pinned = req.pinned_modes.clone();
+    for (id, _) in &req.controls {
+        if let Some(mode) = auto_mode_for_control(id) {
+            if !pinned.iter().any(|p| p == mode) {
+                pinned.push(mode.to_string());
+            }
+        }
+    }
+    pinned
+}
+
+/// Re-enter continuous AF/AE/WB before convergence. Best effort: a camera that
+/// does not expose a mode still settles, and the caller reports the lock state
+/// it actually observed.
+pub fn restore_continuous_modes(session: &mut dyn CameraSession, pinned: &[String]) {
+    for mode in CONTINUOUS_MODES {
+        if pinned.iter().any(|p| p == mode) {
+            continue;
+        }
+        if let Err(e) = session.set_control(mode, ControlValue::Bool(true)) {
+            tracing::debug!(control = mode, error = %e, "continuous mode not re-entered");
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +191,37 @@ fn grab_with_retries(
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Age of a frame from its device PTS, when the backend provides one.
+fn frame_age(frame: &Frame) -> Option<Duration> {
+    frame
+        .timestamp
+        .map(|ts| Instant::now().saturating_duration_since(ts))
+}
+
+/// Grab a frame and reject a stale one. With the vendored one-slot queue a
+/// single flush empties the queue, so the next delivered frame is fresh; the
+/// PTS check is the backstop for a stalled producer or a device that ignores
+/// the flush.
+fn grab_fresh(
+    session: &mut dyn CameraSession,
+    cfg: &SettleConfig,
+    deadline: Instant,
+) -> Result<Frame> {
+    let mut stale: usize = 0;
+    loop {
+        let frame = grab_with_retries(session, cfg, deadline)?;
+        match frame_age(&frame) {
+            Some(age) if age > cfg.max_frame_age => {
+                stale += 1;
+                if stale > cfg.max_stale_retries || Instant::now() >= deadline {
+                    return Err(Error::StaleFrame);
+                }
+            }
+            _ => return Ok(frame),
         }
     }
 }
@@ -229,11 +332,10 @@ pub fn run_capture(
             exposure_locked = exposure_locked_now(session).unwrap_or(false);
         }
         let deadline = Instant::now() + cfg.grab_budget;
-        // Freshness without PTS: `flush` discards whatever accumulated while
-        // the session was idle, so the grab below returns a newly delivered
-        // frame.
+        // The one-slot queue holds at most one stale frame; flush pops it, and
+        // grab_fresh rejects a frame whose PTS is older than the budget.
         flush_queued(session)?;
-        let frame = grab_with_retries(session, cfg, deadline)?;
+        let frame = grab_fresh(session, cfg, deadline)?;
         settle_ms_used = t0.elapsed().as_millis() as u64;
         frame
     } else {
@@ -241,6 +343,9 @@ pub fn run_capture(
         // post-lock sleep lets stale frames queue up, so flush once before
         // taking the shot.
         let t0 = Instant::now();
+        // Re-enter auto modes first: a session may still carry the previous
+        // shot's exposure lock, and settling a locked camera cannot converge.
+        restore_continuous_modes(session, &effective_pinned_modes(req));
         settle_discard(session, cfg.settle_ms, cfg.max_grab_retries)?;
         if req.lock_exposure {
             let (applied, reason) = try_lock_exposure(session)?;
@@ -251,10 +356,13 @@ pub fn run_capture(
             }
         } else {
             exposure_locked = exposure_locked_now(session).unwrap_or(false);
+            if exposure_locked {
+                exposure_lock_reason = Some("already locked; no auto convergence".into());
+            }
         }
         let deadline = Instant::now() + cfg.grab_budget;
         flush_queued(session)?;
-        let frame = grab_with_retries(session, cfg, deadline)?;
+        let frame = grab_fresh(session, cfg, deadline)?;
         settle_ms_used = t0.elapsed().as_millis() as u64;
         frame
     };
@@ -272,10 +380,38 @@ pub fn run_capture(
     })
 }
 
-/// Convergence-only pass for `open_camera` pre-warm (plan §6): no lock, no
-/// frame returned. Returns actual elapsed ms.
-pub fn settle_only(session: &mut dyn CameraSession, settle_ms: u64) -> Result<u64> {
-    settle_discard(session, settle_ms, 3)
+/// Convergence-only pass for `open_camera` pre-warm (plan §6): re-enter auto
+/// modes, converge, then restore the modes the device had before so a
+/// pre-warmed session is as ready as it was (a prior exposure lock stays
+/// locked and the next warm capture does not pay the post-lock delay).
+/// `pinned` comes from the persisted profile.
+pub fn settle_only(
+    session: &mut dyn CameraSession,
+    settle_ms: u64,
+    pinned: &[String],
+) -> Result<u64> {
+    let before = session.controls().unwrap_or_default();
+    let saved: Vec<(String, ControlValue)> = CONTINUOUS_MODES
+        .iter()
+        .filter(|mode| !pinned.iter().any(|p| p == *mode))
+        .filter_map(|mode| {
+            before
+                .iter()
+                .find(|c| c.id == *mode)
+                .and_then(|c| c.current.clone())
+                .map(|value| ((*mode).to_string(), value))
+        })
+        .collect();
+
+    restore_continuous_modes(session, pinned);
+    let used = settle_discard(session, settle_ms, 3)?;
+
+    for (id, value) in saved {
+        if let Err(e) = session.set_control(&id, value) {
+            tracing::debug!(control = %id, error = %e, "pre-warm mode restore failed");
+        }
+    }
+    Ok(used)
 }
 
 #[cfg(test)]
@@ -327,6 +463,7 @@ mod tests {
             lock_delay_ms: 0,
             grab_budget: Duration::from_millis(200),
             max_grab_retries: 3,
+            ..Default::default()
         };
         let req = CaptureRequest::default();
         let t0 = Instant::now();
@@ -436,9 +573,141 @@ mod tests {
     }
 
     #[test]
+    fn stale_frame_is_rejected() {
+        let mut s = MockSession::new_small();
+        s.stale_by = Some(Duration::from_secs(5));
+        let req = CaptureRequest::default();
+        let err = run_capture(&mut s, true, &req, &cold_cfg(0)).unwrap_err();
+        assert_eq!(err.code(), "stale_frame");
+    }
+
+    #[test]
     fn settle_only_reports_elapsed() {
         let mut s = MockSession::new_small();
-        let used = settle_only(&mut s, 100).unwrap();
+        let used = settle_only(&mut s, 100, &[]).unwrap();
         assert!(used >= 100);
+    }
+
+    #[test]
+    fn cold_capture_reenables_continuous_modes_before_locking() {
+        let mut s = MockSession::new_small();
+        s.set_control("exposure_auto", ControlValue::Bool(false))
+            .unwrap();
+        s.set_control("focus_auto", ControlValue::Bool(false))
+            .unwrap();
+        s.control_writes.clear();
+        let req = CaptureRequest {
+            lock_exposure: true,
+            ..Default::default()
+        };
+        let out = run_capture(&mut s, false, &req, &cold_cfg(0)).unwrap();
+        assert!(out.exposure_locked);
+
+        let auto_on = s
+            .control_writes
+            .iter()
+            .position(|(id, v)| id == "exposure_auto" && v == &ControlValue::Bool(true))
+            .expect("cold path must re-enter auto exposure");
+        let lock_off = s
+            .control_writes
+            .iter()
+            .rposition(|(id, v)| id == "exposure_auto" && v == &ControlValue::Bool(false))
+            .expect("capture must lock exposure");
+        assert!(auto_on < lock_off, "auto re-entry must precede the lock");
+        assert!(s
+            .control_writes
+            .iter()
+            .any(|(id, v)| id == "focus_auto" && v == &ControlValue::Bool(true)));
+    }
+
+    #[test]
+    fn pinned_modes_are_not_reenabled() {
+        let mut s = MockSession::new_small();
+        s.set_control("exposure_auto", ControlValue::Bool(false))
+            .unwrap();
+        s.set_control("focus_auto", ControlValue::Bool(false))
+            .unwrap();
+        s.control_writes.clear();
+        let req = CaptureRequest {
+            // A manual exposure control pins AE; a profile pin holds AF.
+            controls: vec![("exposure_time".into(), ControlValue::Int(10))],
+            pinned_modes: vec!["focus_auto".into()],
+            ..Default::default()
+        };
+        run_capture(&mut s, false, &req, &cold_cfg(0)).unwrap();
+        assert!(
+            !s.control_writes
+                .iter()
+                .any(|(id, v)| id == "exposure_auto" && v == &ControlValue::Bool(true)),
+            "manual exposure request must not re-enable AE"
+        );
+        assert!(
+            !s.control_writes
+                .iter()
+                .any(|(id, v)| id == "focus_auto" && v == &ControlValue::Bool(true)),
+            "pinned focus must not be re-enabled"
+        );
+    }
+
+    #[test]
+    fn cold_capture_without_lock_reports_already_locked() {
+        let mut s = MockSession::new_small();
+        s.set_control("exposure_auto", ControlValue::Bool(false))
+            .unwrap();
+        let req = CaptureRequest {
+            pinned_modes: vec!["exposure_auto".into()],
+            lock_exposure: false,
+            ..Default::default()
+        };
+        let out = run_capture(&mut s, false, &req, &cold_cfg(0)).unwrap();
+        assert!(out.exposure_locked);
+        assert_eq!(
+            out.exposure_lock_reason.as_deref(),
+            Some("already locked; no auto convergence")
+        );
+    }
+
+    #[test]
+    fn settle_only_reenables_continuous_modes_then_restores() {
+        let mut s = MockSession::new_small();
+        s.set_control("exposure_auto", ControlValue::Bool(false))
+            .unwrap();
+        s.set_control("focus_auto", ControlValue::Bool(false))
+            .unwrap();
+        s.control_writes.clear();
+        settle_only(&mut s, 0, &[]).unwrap();
+        assert!(s
+            .control_writes
+            .iter()
+            .any(|(id, v)| id == "exposure_auto" && v == &ControlValue::Bool(true)));
+        // Pre-warm must not leave the camera unlocked: the next warm capture
+        // would re-lock and pay the post-lock delay.
+        let current = |id: &str| {
+            s.controls
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.current.clone())
+        };
+        assert_eq!(current("exposure_auto"), Some(ControlValue::Bool(false)));
+        assert_eq!(current("focus_auto"), Some(ControlValue::Bool(false)));
+    }
+
+    #[test]
+    fn restore_continuous_modes_respects_pins() {
+        let mut s = MockSession::new_small();
+        s.set_control("exposure_auto", ControlValue::Bool(false))
+            .unwrap();
+        s.set_control("focus_auto", ControlValue::Bool(false))
+            .unwrap();
+        s.control_writes.clear();
+        restore_continuous_modes(&mut s, &["exposure_auto".to_string()]);
+        assert!(
+            !s.control_writes.iter().any(|(id, _)| id == "exposure_auto"),
+            "pinned exposure must stay locked"
+        );
+        assert!(s
+            .control_writes
+            .iter()
+            .any(|(id, v)| id == "focus_auto" && v == &ControlValue::Bool(true)));
     }
 }

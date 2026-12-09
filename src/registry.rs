@@ -14,6 +14,7 @@ use crate::backend::{
     ActiveFormat, CameraBackend, CameraDescriptor, CameraSession, ControlDescriptor, ControlValue,
     Error, FormatRequest, Result,
 };
+use crate::pipeline::{pinned_auto_modes, restore_continuous_modes};
 use crate::profiles::{Profile, Profiles};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -241,13 +242,17 @@ impl Registry {
 
         // Sessions for cameras that vanished are closed after the state lock is
         // released: dropping a Camera stops its stream (blocking I/O).
-        let mut gone: Vec<Box<dyn CameraSession + Send>> = Vec::new();
+        let mut gone: Vec<(Box<dyn CameraSession + Send>, Vec<String>)> = Vec::new();
         let mut kept = HashMap::new();
         for (name, entry) in state.sessions.drain() {
             if cameras.iter().any(|c| c.present && c.name == name) {
                 kept.insert(name, entry);
             } else {
-                gone.push(entry.session);
+                let pinned = profiles
+                    .get(&name)
+                    .map(|p| pinned_auto_modes(p.controls.keys().map(String::as_str)))
+                    .unwrap_or_default();
+                gone.push((entry.session, pinned));
             }
         }
         state.sessions = kept;
@@ -259,7 +264,8 @@ impl Registry {
 
         if !gone.is_empty() {
             tokio::task::spawn_blocking(move || {
-                for mut session in gone {
+                for (mut session, pinned) in gone {
+                    restore_continuous_modes(session.as_mut(), &pinned);
                     let _ = session.close();
                 }
             });
@@ -399,8 +405,13 @@ impl Registry {
             let profiles = self.profiles.lock().await;
             profiles.get(&entry.name).cloned()
         };
+        let pinned_modes = profile
+            .as_ref()
+            .map(|p| pinned_auto_modes(p.controls.keys().map(String::as_str)))
+            .unwrap_or_default();
         let descriptor = entry.descriptor.clone();
 
+        let pinned_for_close = pinned_modes.clone();
         let joined = tokio::task::spawn_blocking(move || {
             let mut session = match session {
                 Some(s) => s,
@@ -414,6 +425,7 @@ impl Registry {
             match f(session.as_mut(), warm) {
                 Ok(value) => Ok((value, Some(session))),
                 Err(e) => {
+                    restore_continuous_modes(session.as_mut(), &pinned_for_close);
                     let _ = session.close();
                     Err(e)
                 }
@@ -478,8 +490,10 @@ impl Registry {
 
         if let Some(s) = evicted {
             // Best-effort close off the reactor; do not hold anything waiting on it.
+            let pinned = pinned_modes.clone();
             tokio::task::spawn_blocking(move || {
                 let mut s = s;
+                restore_continuous_modes(s.as_mut(), &pinned);
                 let _ = s.close();
             });
         }
@@ -607,10 +621,21 @@ impl Registry {
             .unwrap_or_default()
     }
 
+    /// Auto modes the persisted profile pins. Cold convergence and close leave
+    /// these alone; everything else is restored to continuous.
+    pub async fn auto_modes_pinned(&self, name: &str) -> Vec<String> {
+        let profiles = self.profiles.lock().await;
+        profiles
+            .get(name)
+            .map(|p| pinned_auto_modes(p.controls.keys().map(String::as_str)))
+            .unwrap_or_default()
+    }
+
     /// Close a camera's warm session. Idempotent: closing a non-open camera
     /// succeeds with `was_warm = false`.
     pub async fn close(&self, reference: &str) -> Result<(bool, bool)> {
         let name = self.resolve(reference).await?.name;
+        let pinned = self.auto_modes_pinned(&name).await;
         let session = {
             let mut state = self.state.lock().await;
             if state.busy.contains(&name) {
@@ -624,6 +649,7 @@ impl Registry {
             Some(entry) => {
                 tokio::task::spawn_blocking(move || {
                     let mut s = entry.session;
+                    restore_continuous_modes(s.as_mut(), &pinned);
                     s.close()
                 })
                 .await
@@ -973,6 +999,58 @@ mod tests {
             reg.close("macbook-pro-camera").await.unwrap(),
             (true, false)
         );
+    }
+
+    #[tokio::test]
+    async fn close_restores_continuous_modes() {
+        let (reg, backend) = registry("restore").await;
+        reg.capture_settling("macbook-pro-camera", |s, _| {
+            s.set_control("exposure_auto", ControlValue::Bool(false))?;
+            s.set_control("focus_auto", ControlValue::Bool(false))?;
+            s.active_format()
+        })
+        .await
+        .unwrap();
+        reg.close("macbook-pro-camera").await.unwrap();
+
+        let ledger = backend.ledger.lock().unwrap();
+        let closed = ledger.closed_controls.last().expect("close snapshot");
+        let current = |id: &str| {
+            closed
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.current.clone())
+        };
+        assert_eq!(current("exposure_auto"), Some(ControlValue::Bool(true)));
+        assert_eq!(current("focus_auto"), Some(ControlValue::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn close_respects_profile_pinned_modes() {
+        let (reg, backend) = registry("restore-pin").await;
+        reg.set_settings(
+            "s600",
+            vec![("exposure_auto".into(), ControlValue::Bool(false))],
+            true,
+        )
+        .await
+        .unwrap();
+        reg.close("s600").await.unwrap();
+
+        let ledger = backend.ledger.lock().unwrap();
+        let closed = ledger.closed_controls.last().expect("close snapshot");
+        let current = |id: &str| {
+            closed
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.current.clone())
+        };
+        assert_eq!(
+            current("exposure_auto"),
+            Some(ControlValue::Bool(false)),
+            "a profile-pinned exposure lock must survive close"
+        );
+        assert_eq!(current("focus_auto"), Some(ControlValue::Bool(true)));
     }
 
     #[tokio::test]

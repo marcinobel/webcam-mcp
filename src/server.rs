@@ -175,6 +175,7 @@ impl WebcamServer {
         };
         let settle_ms = args.effective_settle_ms();
         let format = args.format.clone();
+        let pinned = self.registry.auto_modes_pinned(&summary.name).await;
         let result = self
             .registry
             .capture_settling_with_format(&summary.name, format.clone(), move |session, warm| {
@@ -191,7 +192,7 @@ impl WebcamServer {
                 let used = if still_warm {
                     0
                 } else {
-                    pipeline::settle_only(session, settle_ms)?
+                    pipeline::settle_only(session, settle_ms, &pinned)?
                 };
                 let actual = session.active_format()?;
                 let controls = session.controls()?;
@@ -241,6 +242,7 @@ impl WebcamServer {
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
             lock_exposure: args.effective_lock_exposure(),
+            pinned_modes: self.registry.auto_modes_pinned(&summary.name).await,
         };
         let max_inline = args.effective_max_inline_width();
         let save = args.effective_save();
@@ -276,6 +278,11 @@ impl WebcamServer {
 
         // Stamp the capture time before encoding (which can take hundreds of ms).
         let captured_at = chrono::Utc::now();
+        let frame_age_ms = outcome.frame.timestamp.map(|ts| {
+            std::time::Instant::now()
+                .saturating_duration_since(ts)
+                .as_millis() as u64
+        });
         // Encode outside the registry lock and off the reactor: a 4K JPEG/PNG
         // encode blocks for hundreds of milliseconds (plan §5).
         let frame = outcome.frame;
@@ -311,6 +318,7 @@ impl WebcamServer {
             fourcc: outcome.actual_format.fourcc.clone(),
             fps: outcome.actual_format.fps,
             settle_ms_used: outcome.settle_ms_used,
+            frame_age_ms,
             warm: outcome.warm,
             exposure_locked: outcome.exposure_locked,
             exposure_lock_reason: outcome.exposure_lock_reason,

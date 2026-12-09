@@ -180,8 +180,10 @@ on first reference ("open-on-demand") so the agent never has to manage lifecycle
 **Settled state (implemented).** `SessionEntry` carries a `settled` flag. A session opened by
 a settings read is *open* but not converged, so it must not take the warm capture path; only
 the settle pipeline or `open_camera`'s pre-warm marks it settled. A real change to a
-focus/exposure/zoom/WB control clears it (resending the current value does not). The `warm`
-returned by `capture`/`open_camera` therefore means "open **and** settled".
+focus/exposure/zoom/WB control clears it (resending the current value does not). The cleared
+bit is written in the same critical section that reinserts the session, so a concurrent
+capture cannot observe the old settled state. The `warm` returned by `capture`/`open_camera`
+therefore means "open **and** settled".
 
 ## 6. Tool surface (MCP)
 
@@ -212,10 +214,11 @@ model-supplied path was an arbitrary-write surface; the CLI keeps `--out` for sh
 Out-of-bounds params are rejected with `invalid_param` at the schema boundary, before the
 settle pipeline runs.
 Flow (canonical order – controls go in **before** settle so §7's convergence window covers
-them): resolve → open-on-demand → apply format (if changed) → apply control overrides →
-settle pipeline (§7) → exposure lock → post-lock delay → grab fresh frame → encode (outside
-any lock) → release/keep session. Any effective focus/exposure/zoom/WB control change forces a
-re-settle (§7).
+them): resolve → open-on-demand → apply format (if changed) → value controls (bias, zoom,
+manual focus, brightness, ...) → mode flags (auto focus/exposure/WB) → settle pipeline (§7) →
+exposure lock → post-lock delay → grab fresh frame → encode (outside any lock) → release/keep
+session. An unchanged control is reported as applied but not written, so it cannot invalidate
+warmth; any effective focus/exposure/zoom/WB change forces a re-settle (§7).
 Result:
 - `ImageContent` (JPEG, downscaled to `max_inline_width`, q≈85) — what the model sees;
 - text block: `{camera, file_path, saved, actual_width, actual_height, fourcc, fps,

@@ -106,6 +106,16 @@ fn effective_pinned_modes(req: &CaptureRequest) -> Vec<String> {
     pinned
 }
 
+/// Canonical control write order (plan §6): value controls (bias, zoom, manual
+/// focus, brightness, ...) before mode flags. The exposure lock is applied
+/// after settle by the capture pipeline.
+pub fn control_order(id: &str) -> u8 {
+    match id {
+        "focus_auto" | "exposure_auto" | "whitebalance_auto" => 1,
+        _ => 0,
+    }
+}
+
 /// Re-enter continuous AF/AE/WB before convergence. Best effort: a camera that
 /// does not expose a mode still settles, and the caller reports the lock state
 /// it actually observed.
@@ -287,16 +297,26 @@ pub fn run_capture(
     let mut controls_rejected = Vec::new();
     let mut controls_affect_settle = false;
     let before = session.controls().unwrap_or_default();
-    for (id, value) in &req.controls {
+    // Stable sort: value controls first, then mode flags. Request order is
+    // preserved within each group.
+    let mut ordered: Vec<&(String, ControlValue)> = req.controls.iter().collect();
+    ordered.sort_by_key(|(id, _)| control_order(id));
+    for (id, value) in ordered {
         let changed = before
             .iter()
             .find(|c| &c.id == id)
             .and_then(|c| c.current.clone())
             != Some(value.clone());
+        if !changed {
+            // No-op writes still appear in the response; the device is not
+            // touched, so an unchanged focus value cannot invalidate warmth.
+            controls_applied.push(id.clone());
+            continue;
+        }
         match session.set_control(id, value.clone()) {
             Ok(()) => {
                 controls_applied.push(id.clone());
-                if changed && is_settle_affecting(id) {
+                if is_settle_affecting(id) {
                     controls_affect_settle = true;
                 }
             }
@@ -596,6 +616,53 @@ mod tests {
         assert_eq!(err.code(), "frame_format_mismatch");
         assert!(err.to_string().contains("32x24"));
         assert!(err.to_string().contains("64x48"));
+    }
+
+    #[test]
+    fn unchanged_control_is_not_written() {
+        let mut s = MockSession::new_small(); // brightness = 50
+        s.control_writes.clear();
+        let req = CaptureRequest {
+            controls: vec![("brightness".into(), ControlValue::Int(50))],
+            ..Default::default()
+        };
+        let out = run_capture(&mut s, true, &req, &cold_cfg(0)).unwrap();
+        assert!(out.warm);
+        assert_eq!(out.controls_applied, vec!["brightness".to_string()]);
+        assert!(
+            !s.control_writes.iter().any(|(id, _)| id == "brightness"),
+            "an unchanged value must not be written"
+        );
+    }
+
+    #[test]
+    fn value_controls_are_written_before_mode_controls() {
+        let mut s = MockSession::new_small();
+        s.control_writes.clear();
+        let req = CaptureRequest {
+            // Deliberately mode-first; the pipeline must reorder.
+            controls: vec![
+                ("focus_auto".into(), ControlValue::Bool(false)),
+                ("brightness".into(), ControlValue::Int(60)),
+            ],
+            ..Default::default()
+        };
+        run_capture(&mut s, false, &req, &cold_cfg(0)).unwrap();
+        let brightness = s
+            .control_writes
+            .iter()
+            .position(|(id, _)| id == "brightness")
+            .expect("brightness written");
+        let focus = s
+            .control_writes
+            .iter()
+            .position(|(id, v)| id == "focus_auto" && v == &ControlValue::Bool(false))
+            .expect("focus written");
+        assert!(
+            brightness < focus,
+            "value controls must precede mode flags: {:?}",
+            s.control_writes
+        );
     }
 
     #[test]

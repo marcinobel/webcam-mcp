@@ -14,7 +14,7 @@ use crate::backend::{
     ActiveFormat, CameraBackend, CameraDescriptor, CameraSession, ControlDescriptor, ControlValue,
     Error, FormatRequest, Result,
 };
-use crate::pipeline::{pinned_auto_modes, restore_continuous_modes};
+use crate::pipeline::{control_order, pinned_auto_modes, restore_continuous_modes};
 use crate::profiles::{Profile, Profiles};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -94,6 +94,8 @@ struct SessionEntry {
     /// settle-affecting change happened since. "Warm" captures require this.
     settled: bool,
 }
+
+type CaptureTaskResult<T> = Result<((T, bool), Option<Box<dyn CameraSession + Send>>)>;
 
 #[derive(Default)]
 struct State {
@@ -333,7 +335,12 @@ impl Registry {
         T: Send + 'static,
         F: FnOnce(&mut dyn CameraSession, bool) -> Result<T> + Send + 'static,
     {
-        self.capture_inner(reference, false, None, f).await
+        // A non-settling read preserves the settled bit it found: a warm
+        // session stays warm, a fresh/unsettled one stays cold.
+        self.capture_inner_settled(reference, None, move |s, warm| {
+            f(s, warm).map(|value| (value, warm))
+        })
+        .await
     }
 
     /// Like [`capture`](Self::capture), but a successful call leaves the
@@ -343,7 +350,10 @@ impl Registry {
         T: Send + 'static,
         F: FnOnce(&mut dyn CameraSession, bool) -> Result<T> + Send + 'static,
     {
-        self.capture_inner(reference, true, None, f).await
+        self.capture_inner_settled(reference, None, move |s, warm| {
+            f(s, warm).map(|value| (value, true))
+        })
+        .await
     }
 
     /// Settling capture that opens a cold session with `format` already applied
@@ -358,21 +368,26 @@ impl Registry {
         T: Send + 'static,
         F: FnOnce(&mut dyn CameraSession, bool) -> Result<T> + Send + 'static,
     {
-        self.capture_inner(reference, true, format, f).await
+        self.capture_inner_settled(reference, format, move |s, warm| {
+            f(s, warm).map(|value| (value, true))
+        })
+        .await
     }
 
-    async fn capture_inner<T, F>(
+    /// Core take-out protocol. The closure returns the value plus the settled
+    /// bit to store when the session is reinserted, so a mutation that
+    /// invalidates warmth is committed atomically with the reinsert.
+    async fn capture_inner_settled<T, F>(
         &self,
         reference: &str,
-        settle_after: bool,
         open_format: Option<FormatRequest>,
         f: F,
     ) -> Result<(T, bool)>
     where
         T: Send + 'static,
-        F: FnOnce(&mut dyn CameraSession, bool) -> Result<T> + Send + 'static,
+        F: FnOnce(&mut dyn CameraSession, bool) -> Result<(T, bool)> + Send + 'static,
     {
-        let (entry, session, warm, settled_before) = {
+        let (entry, session, warm) = {
             let mut state = self.state.lock().await;
             let entry = self.resolve_locked(&state, reference)?.clone();
             if !entry.present {
@@ -397,7 +412,7 @@ impl Registry {
                 None => (None, false),
             };
             let warm = session.is_some() && settled_before;
-            (entry, session, warm, settled_before)
+            (entry, session, warm)
         };
 
         let backend = self.backend.clone();
@@ -423,7 +438,7 @@ impl Registry {
                 )?,
             };
             match f(session.as_mut(), warm) {
-                Ok(value) => Ok((value, Some(session))),
+                Ok((value, settled_after)) => Ok(((value, settled_after), Some(session))),
                 Err(e) => {
                     restore_continuous_modes(session.as_mut(), &pinned_for_close);
                     let _ = session.close();
@@ -435,19 +450,18 @@ impl Registry {
 
         // A panic must still release the reservation: otherwise the camera is
         // wedged in `busy` and the global in-flight slot leaks forever.
-        let result: Result<(T, Option<Box<dyn CameraSession + Send>>)> = match joined {
+        let result: CaptureTaskResult<T> = match joined {
             Ok(result) => result,
             Err(e) => Err(Error::Backend(format!("capture task panicked: {e}"))),
         };
 
         let mut evicted: Option<Box<dyn CameraSession + Send>> = None;
-        let settled_after = settle_after || settled_before;
         let out = {
             let mut state = self.state.lock().await;
             state.busy.remove(&entry.name);
             state.in_flight = state.in_flight.saturating_sub(1);
             match result {
-                Ok((value, session)) => {
+                Ok(((value, settled_after), session)) => {
                     if let Some(s) = session {
                         if self.cfg.warm_cap == 0 {
                             evicted = Some(s);
@@ -524,23 +538,33 @@ impl Registry {
         persist: bool,
     ) -> Result<SettingsOutcome> {
         let (outcome, _) = self
-            .capture(reference, move |s, _| {
+            .capture_inner_settled(reference, None, move |s, warm| {
                 let before = s.controls()?;
+                let mut controls = controls;
+                controls.sort_by_key(|(id, _)| control_order(id));
                 let mut applied = Vec::new();
                 let mut rejected = Vec::new();
                 for (id, value) in &controls {
+                    let old = before
+                        .iter()
+                        .find(|c| &c.id == id)
+                        .and_then(|c| c.current.clone());
+                    if old.as_ref() == Some(value) {
+                        // Unchanged value: report the no-op, do not touch the
+                        // device, and do not invalidate warmth.
+                        applied.push(ControlChange {
+                            id: id.clone(),
+                            old,
+                            new: value.clone(),
+                        });
+                        continue;
+                    }
                     match s.set_control(id, value.clone()) {
-                        Ok(()) => {
-                            let old = before
-                                .iter()
-                                .find(|c| &c.id == id)
-                                .and_then(|c| c.current.clone());
-                            applied.push(ControlChange {
-                                id: id.clone(),
-                                old,
-                                new: value.clone(),
-                            });
-                        }
+                        Ok(()) => applied.push(ControlChange {
+                            id: id.clone(),
+                            old,
+                            new: value.clone(),
+                        }),
                         Err(e) => rejected.push(ControlRejection {
                             id: id.clone(),
                             code: e.code().to_string(),
@@ -548,20 +572,16 @@ impl Registry {
                         }),
                     }
                 }
-                Ok(SettingsOutcome { applied, rejected })
+                let unsettled = applied.iter().any(|c| {
+                    c.old.as_ref() != Some(&c.new) && crate::backend::is_settle_affecting(&c.id)
+                });
+                // Commit the settled bit with the reinsert: no window where a
+                // concurrent capture sees the old settled state.
+                Ok((SettingsOutcome { applied, rejected }, warm && !unsettled))
             })
             .await?;
 
         let name = self.resolve(reference).await?.name;
-        // A focus/exposure/zoom/WB change invalidates the settled state; an
-        // unchanged value does not.
-        let unsettled = outcome
-            .applied
-            .iter()
-            .any(|c| c.old.as_ref() != Some(&c.new) && crate::backend::is_settle_affecting(&c.id));
-        if unsettled {
-            self.mark_unsettled(&name).await;
-        }
         if persist && !outcome.applied.is_empty() {
             let values: Vec<(String, ControlValue)> = outcome
                 .applied
@@ -571,15 +591,6 @@ impl Registry {
             self.persist_controls(&name, &values).await;
         }
         Ok(outcome)
-    }
-
-    /// Mark a warm session as needing convergence (a settle-affecting control
-    /// was applied outside the capture pipeline).
-    async fn mark_unsettled(&self, name: &str) {
-        let mut state = self.state.lock().await;
-        if let Some(entry) = state.sessions.get_mut(name) {
-            entry.settled = false;
-        }
     }
 
     /// Persist already-applied control values to `profiles.json` (best effort).
@@ -999,6 +1010,42 @@ mod tests {
             reg.close("macbook-pro-camera").await.unwrap(),
             (true, false)
         );
+    }
+
+    #[tokio::test]
+    async fn set_settings_noop_keeps_the_session_settled() {
+        let (reg, backend) = registry("settings-noop").await;
+        reg.capture_settling("s600", |s, _| s.active_format())
+            .await
+            .unwrap();
+        reg.set_settings(
+            "s600",
+            vec![("focus_auto".into(), ControlValue::Bool(false))],
+            false,
+        )
+        .await
+        .unwrap();
+        // Re-settle after the real change.
+        reg.capture_settling("s600", |s, _| s.active_format())
+            .await
+            .unwrap();
+
+        let writes_before = backend.ledger.lock().unwrap().writes.len();
+        reg.set_settings(
+            "s600",
+            vec![("focus_auto".into(), ControlValue::Bool(false))],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            backend.ledger.lock().unwrap().writes.len(),
+            writes_before,
+            "an unchanged set_settings value must not touch the device"
+        );
+
+        let (_, warm) = reg.capture("s600", |s, _| s.active_format()).await.unwrap();
+        assert!(warm, "a no-op set_settings must not invalidate warmth");
     }
 
     #[tokio::test]

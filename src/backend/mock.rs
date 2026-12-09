@@ -14,10 +14,30 @@ use std::sync::{Arc, Mutex};
 
 fn standard_formats() -> Vec<FormatDescriptor> {
     vec![
-        FormatDescriptor { width: 3840, height: 2160, fps: 30.0, fourcc: "YUY2".into() },
-        FormatDescriptor { width: 1920, height: 1080, fps: 30.0, fourcc: "YUY2".into() },
-        FormatDescriptor { width: 1280, height: 720, fps: 30.0, fourcc: "YUY2".into() },
-        FormatDescriptor { width: 640, height: 480, fps: 30.0, fourcc: "YUY2".into() },
+        FormatDescriptor {
+            width: 3840,
+            height: 2160,
+            fps: 30.0,
+            fourcc: "YUY2".into(),
+        },
+        FormatDescriptor {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            fourcc: "YUY2".into(),
+        },
+        FormatDescriptor {
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            fourcc: "YUY2".into(),
+        },
+        FormatDescriptor {
+            width: 640,
+            height: 480,
+            fps: 30.0,
+            fourcc: "YUY2".into(),
+        },
     ]
 }
 
@@ -27,7 +47,11 @@ fn standard_controls() -> Vec<ControlDescriptor> {
             id: "brightness".into(),
             label: "Brightness".into(),
             value_type: ValueType::Int,
-            range: Some(Range { min: 0.0, max: 100.0, step: Some(1.0) }),
+            range: Some(Range {
+                min: 0.0,
+                max: 100.0,
+                step: Some(1.0),
+            }),
             default: Some(ControlValue::Int(50)),
             auto_supported: false,
             manual_supported: true,
@@ -92,7 +116,12 @@ pub struct MockSession {
 impl MockSession {
     pub fn new_small() -> Self {
         Self {
-            format: ActiveFormat { width: 64, height: 48, fps: 30.0, fourcc: "YUY2".into() },
+            format: ActiveFormat {
+                width: 64,
+                height: 48,
+                fps: 30.0,
+                fourcc: "YUY2".into(),
+            },
             controls: standard_controls(),
             grab_failures_left: 0,
             grab_count: 0,
@@ -122,12 +151,12 @@ impl CameraSession for MockSession {
                 control: id.into(),
                 reason: "unknown control".into(),
             })?;
-        let type_ok = match (&value, c.value_type) {
-            (ControlValue::Bool(_), ValueType::Bool) => true,
-            (ControlValue::Int(_), ValueType::Int) => true,
-            (ControlValue::Float(_), ValueType::Float) => true,
-            _ => false,
-        };
+        let type_ok = matches!(
+            (&value, c.value_type),
+            (ControlValue::Bool(_), ValueType::Bool)
+                | (ControlValue::Int(_), ValueType::Int)
+                | (ControlValue::Float(_), ValueType::Float)
+        );
         if !type_ok {
             return Err(Error::InvalidParam(format!(
                 "control '{id}' expects {:?}, got {value}",

@@ -1,11 +1,834 @@
-//! Camera registry + warm-session cache (plan §5) — implemented by the server workstream.
+//! Camera registry + warm-session cache (plan §5) — concurrency core.
 //!
 //! - Resolution order: registry name → unique string → unambiguous human-name
 //!   substring → index (flagged unstable).
-//! - `tokio::sync::Mutex<HashMap<Name, SessionEntry>>`; lock held ONLY for map
-//!   mutations, never across settle/grab/await.
-//! - Take-out protocol: a capture removes its `SessionEntry` for its duration
-//!   (⇒ one in-flight capture per camera) and re-inserts/removes on completion
-//!   or error. Global in-flight cap 4 → `device_busy`.
-//! - Profiles in `<config>/webcam-mcp/profiles.json`; never rebind a missing
-//!   camera's name to a new index silently.
+//! - `tokio::sync::Mutex<State>`; the lock is held ONLY for map mutations,
+//!   never across settle/grab/await. A capture TAKES its session out of the
+//!   map for the duration (⇒ at most one in-flight capture per camera) and
+//!   re-inserts or drops it on completion.
+//! - Global in-flight cap (default 4) → `device_busy`.
+//! - Profiles in `<config>/webcam-mcp/profiles.json`; a missing camera is
+//!   reported offline and its name is never silently rebound to another index.
+
+use crate::backend::{
+    ActiveFormat, CameraBackend, CameraDescriptor, CameraSession, ControlDescriptor, ControlValue,
+    Error, Result,
+};
+use crate::profiles::{Profile, Profiles};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::Mutex;
+
+#[derive(Debug, Clone)]
+pub struct RegistryConfig {
+    /// `<config>/webcam-mcp` — profiles.json lives here.
+    pub config_dir: PathBuf,
+    /// Warm-session LRU cap (plan §5: 4).
+    pub warm_cap: usize,
+    /// Global in-flight capture cap (plan §5: 4).
+    pub max_in_flight: usize,
+}
+
+impl RegistryConfig {
+    pub fn with_config_dir(config_dir: PathBuf) -> Self {
+        Self {
+            config_dir,
+            warm_cap: 4,
+            max_in_flight: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum CameraStatus {
+    Open,
+    Closed,
+    Offline,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CameraSummary {
+    pub name: String,
+    pub human_name: String,
+    pub backend: String,
+    pub unique_string: Option<String>,
+    pub index: u32,
+    pub status: CameraStatus,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ControlChange {
+    pub id: String,
+    pub old: Option<ControlValue>,
+    pub new: ControlValue,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ControlRejection {
+    pub id: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SettingsOutcome {
+    pub applied: Vec<ControlChange>,
+    pub rejected: Vec<ControlRejection>,
+}
+
+#[derive(Debug, Clone)]
+struct CameraEntry {
+    name: String,
+    descriptor: CameraDescriptor,
+    present: bool,
+}
+
+struct SessionEntry {
+    session: Box<dyn CameraSession + Send>,
+    opened_at: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    cameras: Vec<CameraEntry>,
+    sessions: HashMap<String, SessionEntry>,
+    busy: HashSet<String>,
+    in_flight: usize,
+}
+
+pub struct Registry {
+    backend: Arc<dyn CameraBackend>,
+    cfg: RegistryConfig,
+    state: Mutex<State>,
+    profiles: Mutex<Profiles>,
+}
+
+impl Registry {
+    pub fn new(backend: Arc<dyn CameraBackend>, cfg: RegistryConfig) -> Self {
+        let profiles = Profiles::load(&cfg.config_dir);
+        Self {
+            backend,
+            cfg,
+            state: Mutex::new(State::default()),
+            profiles: Mutex::new(profiles),
+        }
+    }
+
+    /// Enumerate the backend and reconcile with persisted profiles.
+    /// Call once at startup (and on explicit refresh).
+    pub async fn refresh(&self) -> Result<()> {
+        let backend = self.backend.clone();
+        let descriptors = tokio::task::spawn_blocking(move || backend.list())
+            .await
+            .map_err(|e| Error::Backend(format!("enumerate task: {e}")))??;
+
+        let mut profiles = self.profiles.lock().await;
+        let mut state = self.state.lock().await;
+        let mut profiles_changed = false;
+
+        // Match each descriptor to a persisted profile: unique string first,
+        // then human name + last index as the weak fallback (plan §5).
+        let mut matched: Vec<bool> = vec![false; profiles.cameras.len()];
+        let mut seen: Vec<(CameraDescriptor, Option<usize>)> = Vec::new();
+        for d in descriptors {
+            let by_unique = profiles
+                .cameras
+                .iter()
+                .enumerate()
+                .find(|(i, p)| {
+                    !matched[*i] && p.unique_string.is_some() && p.unique_string == d.unique_string
+                })
+                .map(|(i, _)| i);
+            let by_weak = profiles
+                .cameras
+                .iter()
+                .enumerate()
+                .find(|(i, p)| {
+                    !matched[*i]
+                        && p.unique_string.is_none()
+                        && d.unique_string.is_none()
+                        && p.human_name == d.human_name
+                        && p.last_index == Some(d.index)
+                })
+                .map(|(i, _)| i);
+            let idx = by_unique.or(by_weak);
+            if let Some(i) = idx {
+                matched[i] = true;
+            }
+            seen.push((d, idx));
+        }
+
+        let mut cameras = Vec::new();
+        for (d, idx) in seen {
+            let name = match idx {
+                Some(i) => {
+                    let p = &mut profiles.cameras[i];
+                    if p.last_index != Some(d.index) || p.human_name != d.human_name {
+                        p.last_index = Some(d.index);
+                        p.human_name = d.human_name.clone();
+                        profiles_changed = true;
+                    }
+                    p.name.clone()
+                }
+                None => {
+                    let name = unique_slug(&d.human_name, &profiles);
+                    profiles.cameras.push(Profile {
+                        name: name.clone(),
+                        backend: d.backend.clone(),
+                        unique_string: d.unique_string.clone(),
+                        last_index: Some(d.index),
+                        human_name: d.human_name.clone(),
+                        format: None,
+                        controls: Default::default(),
+                    });
+                    profiles_changed = true;
+                    name
+                }
+            };
+            cameras.push(CameraEntry {
+                name,
+                descriptor: d,
+                present: true,
+            });
+        }
+
+        // Persisted cameras that did not appear → offline, name reserved.
+        for (i, p) in profiles.cameras.iter().enumerate() {
+            if matched.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            if cameras.iter().any(|c| c.name == p.name) {
+                continue;
+            }
+            cameras.push(CameraEntry {
+                name: p.name.clone(),
+                descriptor: CameraDescriptor {
+                    backend: p.backend.clone(),
+                    index: p.last_index.unwrap_or(0),
+                    unique_string: p.unique_string.clone(),
+                    human_name: p.human_name.clone(),
+                },
+                present: false,
+            });
+        }
+
+        // Sessions for cameras that vanished are dropped (camera now offline).
+        state
+            .sessions
+            .retain(|name, _| cameras.iter().any(|c| c.present && &c.name == name));
+        state.cameras = cameras;
+
+        let snapshot = profiles.clone();
+        drop(state);
+        drop(profiles);
+
+        if profiles_changed {
+            if let Err(e) = snapshot.save(&self.cfg.config_dir) {
+                tracing::warn!(error = %e, "could not persist profile bindings");
+            }
+        }
+        Ok(())
+    }
+
+    /// All known cameras, sorted by registry name.
+    pub async fn list(&self) -> Vec<CameraSummary> {
+        let state = self.state.lock().await;
+        let mut out: Vec<CameraSummary> = state
+            .cameras
+            .iter()
+            .map(|c| Self::summary(&state, c))
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Resolution order (plan §5): registry name → unique string →
+    /// unambiguous human-name substring → index (unstable).
+    pub async fn resolve(&self, reference: &str) -> Result<CameraSummary> {
+        let state = self.state.lock().await;
+        let entry = self.resolve_locked(&state, reference)?;
+        Ok(Self::summary(&state, entry))
+    }
+
+    /// Capabilities for one camera (blocking backend call, off the reactor).
+    pub async fn capabilities(&self, reference: &str) -> Result<crate::backend::Capabilities> {
+        let entry = {
+            let state = self.state.lock().await;
+            self.resolve_locked(&state, reference)?.clone()
+        };
+        if !entry.present {
+            return Err(Error::DeviceOffline(entry.name));
+        }
+        let backend = self.backend.clone();
+        let d = entry.descriptor;
+        tokio::task::spawn_blocking(move || backend.capabilities(&d))
+            .await
+            .map_err(|e| Error::Backend(format!("capabilities task: {e}")))?
+    }
+
+    /// Run `f` against the camera's session, opening on demand. Returns the
+    /// closure value plus whether the session was warm (already open).
+    ///
+    /// Take-out protocol: resolve → reserve (busy + global cap) → open-or-take
+    /// in `spawn_blocking` → restore/evict. The registry lock is never held
+    /// across the blocking work.
+    pub async fn capture<T, F>(&self, reference: &str, f: F) -> Result<(T, bool)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut dyn CameraSession, bool) -> Result<T> + Send + 'static,
+    {
+        let (entry, session, warm) = {
+            let mut state = self.state.lock().await;
+            let entry = self.resolve_locked(&state, reference)?.clone();
+            if !entry.present {
+                return Err(Error::DeviceOffline(entry.name));
+            }
+            if state.busy.contains(&entry.name) {
+                return Err(Error::DeviceBusy(format!(
+                    "'{}' already has a capture in flight",
+                    entry.name
+                )));
+            }
+            if state.in_flight >= self.cfg.max_in_flight {
+                return Err(Error::DeviceBusy(format!(
+                    "global in-flight cap ({}) reached",
+                    self.cfg.max_in_flight
+                )));
+            }
+            state.busy.insert(entry.name.clone());
+            state.in_flight += 1;
+            let session = state.sessions.remove(&entry.name).map(|e| e.session);
+            let warm = session.is_some();
+            (entry, session, warm)
+        };
+
+        let backend = self.backend.clone();
+        let profile = {
+            let profiles = self.profiles.lock().await;
+            profiles.get(&entry.name).cloned()
+        };
+        let descriptor = entry.descriptor.clone();
+
+        let result: Result<(T, Option<Box<dyn CameraSession + Send>>)> =
+            tokio::task::spawn_blocking(move || {
+                let mut session = match session {
+                    Some(s) => s,
+                    None => open_session(backend.as_ref(), &descriptor, profile.as_ref())?,
+                };
+                match f(session.as_mut(), warm) {
+                    Ok(value) => Ok((value, Some(session))),
+                    Err(e) => {
+                        let _ = session.close();
+                        Err(e)
+                    }
+                }
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("capture task panicked: {e}")))?;
+
+        let mut evicted: Option<Box<dyn CameraSession + Send>> = None;
+        let out = {
+            let mut state = self.state.lock().await;
+            state.busy.remove(&entry.name);
+            state.in_flight = state.in_flight.saturating_sub(1);
+            match result {
+                Ok((value, session)) => {
+                    if let Some(s) = session {
+                        if self.cfg.warm_cap == 0 {
+                            evicted = Some(s);
+                        } else {
+                            state.sessions.insert(
+                                entry.name.clone(),
+                                SessionEntry {
+                                    session: s,
+                                    opened_at: Instant::now(),
+                                },
+                            );
+                            while state.sessions.len() > self.cfg.warm_cap {
+                                let victim = state
+                                    .sessions
+                                    .iter()
+                                    .min_by_key(|(_, e)| e.opened_at)
+                                    .map(|(k, _)| k.clone());
+                                match victim {
+                                    Some(v) => {
+                                        evicted = state.sessions.remove(&v).map(|e| e.session);
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                    Ok((value, warm))
+                }
+                Err(e) => {
+                    if matches!(e, Error::DeviceOffline(_) | Error::TccDenied) {
+                        if let Some(c) = state.cameras.iter_mut().find(|c| c.name == entry.name) {
+                            c.present = false;
+                        }
+                    }
+                    Err(e)
+                }
+            }
+        };
+
+        if let Some(s) = evicted {
+            // Best-effort close off the reactor; do not hold anything waiting on it.
+            tokio::task::spawn_blocking(move || {
+                let mut s = s;
+                let _ = s.close();
+            });
+        }
+        out
+    }
+
+    /// Pre-warm a session (open on demand). Returns the active format and
+    /// whether the session was already warm.
+    pub async fn open(&self, reference: &str) -> Result<(ActiveFormat, bool)> {
+        self.capture(reference, |s, _| s.active_format()).await
+    }
+
+    /// Current format + full control state for a camera.
+    pub async fn settings(
+        &self,
+        reference: &str,
+    ) -> Result<(ActiveFormat, Vec<ControlDescriptor>)> {
+        self.capture(reference, |s, _| Ok((s.active_format()?, s.controls()?)))
+            .await
+            .map(|(v, _)| v)
+    }
+
+    /// Apply controls; `persist` writes applied values to profiles.json.
+    pub async fn set_settings(
+        &self,
+        reference: &str,
+        controls: Vec<(String, ControlValue)>,
+        persist: bool,
+    ) -> Result<SettingsOutcome> {
+        let (outcome, _) = self
+            .capture(reference, move |s, _| {
+                let before = s.controls().unwrap_or_default();
+                let mut applied = Vec::new();
+                let mut rejected = Vec::new();
+                for (id, value) in &controls {
+                    match s.set_control(id, value.clone()) {
+                        Ok(()) => {
+                            let old = before
+                                .iter()
+                                .find(|c| &c.id == id)
+                                .and_then(|c| c.current.clone());
+                            applied.push(ControlChange {
+                                id: id.clone(),
+                                old,
+                                new: value.clone(),
+                            });
+                        }
+                        Err(e) => rejected.push(ControlRejection {
+                            id: id.clone(),
+                            code: e.code().to_string(),
+                            message: e.to_string(),
+                        }),
+                    }
+                }
+                Ok(SettingsOutcome { applied, rejected })
+            })
+            .await?;
+
+        if persist && !outcome.applied.is_empty() {
+            let name = self.resolve(reference).await?.name;
+            let mut profiles = self.profiles.lock().await;
+            if let Some(p) = profiles.get_mut(&name) {
+                for change in &outcome.applied {
+                    p.controls.insert(change.id.clone(), change.new.clone());
+                }
+                let snapshot = (*profiles).clone();
+                drop(profiles);
+                if let Err(e) = snapshot.save(&self.cfg.config_dir) {
+                    tracing::warn!(error = %e, "could not persist control values");
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Close a camera's warm session. Idempotent: closing a non-open camera
+    /// succeeds with `was_warm = false`.
+    pub async fn close(&self, reference: &str) -> Result<(bool, bool)> {
+        let name = self.resolve(reference).await?.name;
+        let session = {
+            let mut state = self.state.lock().await;
+            if state.busy.contains(&name) {
+                return Err(Error::DeviceBusy(format!(
+                    "'{name}' has a capture in flight"
+                )));
+            }
+            state.sessions.remove(&name)
+        };
+        match session {
+            Some(entry) => {
+                tokio::task::spawn_blocking(move || {
+                    let mut s = entry.session;
+                    s.close()
+                })
+                .await
+                .map_err(|e| Error::Backend(format!("close task: {e}")))??;
+                Ok((true, true))
+            }
+            None => Ok((true, false)),
+        }
+    }
+
+    fn resolve_locked<'a>(&self, state: &'a State, reference: &str) -> Result<&'a CameraEntry> {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            return Err(Error::InvalidParam("empty camera reference".into()));
+        }
+        if let Some(e) = state
+            .cameras
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(reference))
+        {
+            return Ok(e);
+        }
+        if let Some(e) = state.cameras.iter().find(|c| {
+            c.descriptor
+                .unique_string
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(reference))
+        }) {
+            return Ok(e);
+        }
+        let lower = reference.to_lowercase();
+        let hits: Vec<&CameraEntry> = state
+            .cameras
+            .iter()
+            .filter(|c| c.descriptor.human_name.to_lowercase().contains(&lower))
+            .collect();
+        match hits.len() {
+            1 => return Ok(hits[0]),
+            0 => {}
+            _ => {
+                let names: Vec<&str> = hits.iter().map(|c| c.name.as_str()).collect();
+                return Err(Error::InvalidParam(format!(
+                    "camera reference '{reference}' is ambiguous; candidates: {}",
+                    names.join(", ")
+                )));
+            }
+        }
+        if let Ok(idx) = reference.parse::<u32>() {
+            if let Some(e) = state
+                .cameras
+                .iter()
+                .find(|c| c.present && c.descriptor.index == idx)
+            {
+                return Ok(e);
+            }
+        }
+        Err(Error::NotFound(reference.to_string()))
+    }
+
+    fn summary(state: &State, entry: &CameraEntry) -> CameraSummary {
+        let status = if !entry.present {
+            CameraStatus::Offline
+        } else if state.sessions.contains_key(&entry.name) {
+            CameraStatus::Open
+        } else {
+            CameraStatus::Closed
+        };
+        CameraSummary {
+            name: entry.name.clone(),
+            human_name: entry.descriptor.human_name.clone(),
+            backend: entry.descriptor.backend.clone(),
+            unique_string: entry.descriptor.unique_string.clone(),
+            index: entry.descriptor.index,
+            status,
+        }
+    }
+}
+
+fn open_session(
+    backend: &dyn CameraBackend,
+    d: &CameraDescriptor,
+    profile: Option<&Profile>,
+) -> Result<Box<dyn CameraSession + Send>> {
+    let mut session = backend.open(d, profile.and_then(|p| p.format.as_ref()))?;
+    if let Some(p) = profile {
+        for (id, value) in &p.controls {
+            if let Err(e) = session.set_control(id, value.clone()) {
+                tracing::warn!(
+                    camera = %d.human_name,
+                    control = %id,
+                    error = %e,
+                    "persisted control rejected on open"
+                );
+            }
+        }
+    }
+    Ok(session)
+}
+
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str("camera");
+    }
+    out
+}
+
+fn unique_slug(human_name: &str, profiles: &Profiles) -> String {
+    let base = slugify(human_name);
+    let taken = |n: &str| {
+        profiles
+            .cameras
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(n))
+    };
+    if !taken(&base) {
+        return base;
+    }
+    let mut i = 2;
+    loop {
+        let candidate = format!("{base}-{i}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::mock::MockBackend;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("webcam-mcp-registry-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    async fn registry(tag: &str) -> (Registry, Arc<MockBackend>) {
+        let backend = Arc::new(MockBackend::new());
+        let reg = Registry::new(
+            backend.clone(),
+            RegistryConfig::with_config_dir(temp_dir(tag)),
+        );
+        reg.refresh().await.unwrap();
+        (reg, backend)
+    }
+
+    #[tokio::test]
+    async fn refresh_names_cameras() {
+        let (reg, _) = registry("names").await;
+        let list = reg.list().await;
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|c| c.name == "macbook-pro-camera"));
+        assert!(list.iter().any(|c| c.name == "emeet-smartcam-s600"));
+        assert!(list.iter().all(|c| c.status == CameraStatus::Closed));
+    }
+
+    #[tokio::test]
+    async fn resolve_orders() {
+        let (reg, _) = registry("resolve").await;
+        // Unique string from the mock descriptors.
+        assert_eq!(
+            reg.resolve("s600-0x143100328f00e6").await.unwrap().name,
+            "emeet-smartcam-s600"
+        );
+        // Unambiguous human-name substring.
+        assert_eq!(
+            reg.resolve("EMEET").await.unwrap().name,
+            "emeet-smartcam-s600"
+        );
+        // Index (present camera).
+        assert_eq!(reg.resolve("1").await.unwrap().name, "emeet-smartcam-s600");
+        assert!(matches!(reg.resolve("nope").await, Err(Error::NotFound(_))));
+        assert!(matches!(reg.resolve("").await, Err(Error::InvalidParam(_))));
+    }
+
+    #[tokio::test]
+    async fn warm_reuse_opens_once() {
+        let (reg, backend) = registry("warm").await;
+        let (_, warm1) = reg
+            .capture("macbook-pro-camera", |s, _| s.active_format())
+            .await
+            .unwrap();
+        let (_, warm2) = reg
+            .capture("macbook-pro-camera", |s, _| s.active_format())
+            .await
+            .unwrap();
+        assert!(!warm1);
+        assert!(warm2);
+        assert_eq!(*backend.open_count.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_in_flight_per_camera() {
+        let (reg, _) = registry("busy").await;
+        let (a, b) = tokio::join!(
+            reg.capture("s600", |s, _| {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                s.active_format()
+            }),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                reg.capture("s600", |s, _| s.active_format()).await
+            }
+        );
+        assert!(a.is_ok());
+        assert!(matches!(b, Err(Error::DeviceBusy(_))));
+    }
+
+    #[tokio::test]
+    async fn global_in_flight_cap() {
+        let backend = Arc::new(MockBackend::new());
+        let cfg = RegistryConfig {
+            config_dir: temp_dir("cap"),
+            warm_cap: 4,
+            max_in_flight: 1,
+        };
+        let reg = Registry::new(backend, cfg);
+        reg.refresh().await.unwrap();
+        let (a, b) = tokio::join!(
+            reg.capture("macbook-pro-camera", |s, _| {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                s.active_format()
+            }),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                reg.capture("emeet", |s, _| s.active_format()).await
+            }
+        );
+        assert!(a.is_ok());
+        assert!(matches!(b, Err(Error::DeviceBusy(_))));
+    }
+
+    #[tokio::test]
+    async fn offline_on_open_marks_camera() {
+        let mut backend = MockBackend::new();
+        backend.fail_open_with = Some(Error::DeviceOffline("gone".into()));
+        let backend = Arc::new(backend);
+        let reg = Registry::new(
+            backend,
+            RegistryConfig::with_config_dir(temp_dir("offline")),
+        );
+        reg.refresh().await.unwrap();
+        let err = reg
+            .capture("macbook-pro-camera", |s, _| s.active_format())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::DeviceOffline(_)));
+        let list = reg.list().await;
+        assert_eq!(
+            list.iter()
+                .find(|c| c.name == "macbook-pro-camera")
+                .unwrap()
+                .status,
+            CameraStatus::Offline
+        );
+    }
+
+    #[tokio::test]
+    async fn set_settings_roundtrip_and_persist() {
+        let (reg, _) = registry("settings").await;
+        let outcome = reg
+            .set_settings(
+                "s600",
+                vec![
+                    ("brightness".into(), ControlValue::Int(70)),
+                    ("nonexistent".into(), ControlValue::Bool(true)),
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied.len(), 1);
+        assert_eq!(outcome.applied[0].old, Some(ControlValue::Int(50)));
+        assert_eq!(outcome.rejected.len(), 1);
+        assert_eq!(outcome.rejected[0].code, "not_supported_by_camera");
+
+        // Persisted to disk.
+        let profiles = Profiles::load(&reg.cfg.config_dir);
+        assert_eq!(
+            profiles
+                .get("emeet-smartcam-s600")
+                .unwrap()
+                .controls
+                .get("brightness"),
+            Some(&ControlValue::Int(70))
+        );
+
+        // Re-applied on open in a fresh registry.
+        let reg2 = Registry::new(
+            Arc::new(MockBackend::new()),
+            RegistryConfig::with_config_dir(reg.cfg.config_dir.clone()),
+        );
+        reg2.refresh().await.unwrap();
+        let (_, controls) = reg2.settings("s600").await.unwrap();
+        assert_eq!(
+            controls
+                .iter()
+                .find(|c| c.id == "brightness")
+                .unwrap()
+                .current,
+            Some(ControlValue::Int(70))
+        );
+        let _ = std::fs::remove_dir_all(&reg.cfg.config_dir);
+    }
+
+    #[tokio::test]
+    async fn close_is_idempotent() {
+        let (reg, _) = registry("close").await;
+        assert_eq!(
+            reg.close("macbook-pro-camera").await.unwrap(),
+            (true, false)
+        );
+        reg.capture("macbook-pro-camera", |s, _| s.active_format())
+            .await
+            .unwrap();
+        assert_eq!(reg.close("macbook-pro-camera").await.unwrap(), (true, true));
+        assert_eq!(
+            reg.close("macbook-pro-camera").await.unwrap(),
+            (true, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_respects_warm_cap() {
+        let backend = Arc::new(MockBackend::new());
+        let cfg = RegistryConfig {
+            config_dir: temp_dir("evict"),
+            warm_cap: 1,
+            max_in_flight: 4,
+        };
+        let reg = Registry::new(backend.clone(), cfg);
+        reg.refresh().await.unwrap();
+        reg.capture("macbook-pro-camera", |s, _| s.active_format())
+            .await
+            .unwrap();
+        reg.capture("emeet", |s, _| s.active_format())
+            .await
+            .unwrap();
+        // built-in was evicted, so capturing it again must re-open.
+        reg.capture("macbook-pro-camera", |s, _| s.active_format())
+            .await
+            .unwrap();
+        assert_eq!(*backend.open_count.lock().unwrap(), 3);
+    }
+}

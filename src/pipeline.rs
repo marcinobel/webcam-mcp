@@ -1,8 +1,386 @@
-//! Settle / convergence pipeline (plan §7) — implemented by the pipeline workstream.
+//! Settle / convergence pipeline (plan §7).
 //!
-//! Cold path: convergence discard (`settle_ms`, default 4500) → exposure lock →
-//! post-lock delay (`lock_delay_ms`, default 1000) → grab with cooperative
-//! deadline (~5 s budget, retry up to 3×; a stuck `frame()` is not cancellable).
-//! Warm path: session open + format unchanged + no focus/exposure-affecting
-//! control change → skip discard loop, keep exposure lock, grab fresh frame.
-//! Every capture reports `settle_ms_used` actually spent.
+//! Cold path (after open or format change): convergence discard (`settle_ms`,
+//! default 4500) → exposure lock → post-lock delay (`lock_delay_ms`, default
+//! 1000) → grab with cooperative deadline (~5 s budget, retry up to 3×; a stuck
+//! `frame()` is not cancellable — worst case overshoots by one frame read).
+//! Warm path (session open, format unchanged, no focus/exposure-affecting
+//! control change): skip convergence, keep the exposure lock, grab a fresh
+//! frame. Every capture reports `settle_ms_used` actually spent.
+//!
+//! Synchronous by design: called inside `tokio::task::spawn_blocking`.
+
+use crate::backend::{
+    ActiveFormat, CameraSession, ControlValue, Error, FormatRequest, Frame, Result,
+};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct SettleConfig {
+    /// Convergence discard time after open/format change (plan §7: 4500 ms).
+    pub settle_ms: u64,
+    /// Post-exposure-lock delay (plan §7: 1000 ms).
+    pub lock_delay_ms: u64,
+    /// Cooperative deadline for the grab phase (plan §7: ~5 s).
+    pub grab_budget: Duration,
+    /// Grab retry attempts on `grab_timeout` (plan §7: 3).
+    pub max_grab_retries: usize,
+}
+
+impl Default for SettleConfig {
+    fn default() -> Self {
+        Self {
+            settle_ms: 4500,
+            lock_delay_ms: 1000,
+            grab_budget: Duration::from_secs(5),
+            max_grab_retries: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CaptureRequest {
+    /// None = keep the current format.
+    pub format: Option<FormatRequest>,
+    /// Applied before settle (plan §6 canonical order).
+    pub controls: Vec<(String, ControlValue)>,
+    pub lock_exposure: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureOutcome {
+    pub frame: Frame,
+    pub actual_format: ActiveFormat,
+    pub settle_ms_used: u64,
+    pub exposure_locked: bool,
+    pub exposure_lock_reason: Option<String>,
+    pub controls_applied: Vec<String>,
+    pub controls_rejected: Vec<(String, String)>,
+    pub warm: bool,
+}
+
+/// True when a control change invalidates the settled state (focus/exposure).
+fn is_settle_affecting(id: &str) -> bool {
+    id == "focus_auto"
+        || id == "exposure_auto"
+        || id.starts_with("focus")
+        || id.starts_with("exposure")
+}
+
+fn format_matches(req: &FormatRequest, current: &ActiveFormat) -> bool {
+    req.width.map_or(true, |w| w == current.width)
+        && req.height.map_or(true, |h| h == current.height)
+        && req.fps.map_or(true, |f| (f - current.fps).abs() < 0.5)
+        && req
+            .fourcc
+            .as_ref()
+            .map_or(true, |fc| fc.eq_ignore_ascii_case(&current.fourcc))
+}
+
+/// Convergence discard loop (plan §7 step 1). Returns actual elapsed ms.
+fn settle_discard(
+    session: &mut dyn CameraSession,
+    settle_ms: u64,
+    max_retries: usize,
+) -> Result<u64> {
+    let start = Instant::now();
+    let target = Duration::from_millis(settle_ms);
+    let mut retries_left = max_retries;
+    let mut iterations: u32 = 0;
+    while start.elapsed() < target && iterations < 1000 {
+        iterations += 1;
+        let iter_start = Instant::now();
+        let mut failed = false;
+        match session.grab() {
+            Ok(_) => {} // discard — drives the pipeline while AF/AE converge
+            Err(Error::GrabTimeout) if retries_left > 0 => {
+                retries_left -= 1;
+                failed = true;
+            }
+            Err(e) => return Err(e),
+        }
+        // Pace fast sources (mocks, high-fps cameras) so the loop covers the
+        // full wall-clock settle window; real cameras already block per frame.
+        let min_interval = if failed {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(5)
+        };
+        let elapsed = iter_start.elapsed();
+        if elapsed < min_interval {
+            std::thread::sleep(min_interval - elapsed);
+        }
+    }
+    Ok(start.elapsed().as_millis() as u64)
+}
+
+/// Grab with retries under a cooperative deadline (plan §7 step 4).
+fn grab_with_retries(session: &mut dyn CameraSession, cfg: &SettleConfig) -> Result<Frame> {
+    let deadline = Instant::now() + cfg.grab_budget;
+    let mut attempts: usize = 0;
+    loop {
+        match session.grab() {
+            Ok(frame) => return Ok(frame),
+            Err(Error::GrabTimeout) => {
+                attempts += 1;
+                if attempts >= cfg.max_grab_retries || Instant::now() >= deadline {
+                    return Err(Error::GrabTimeout);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn try_lock_exposure(session: &mut dyn CameraSession) -> Result<(bool, Option<String>)> {
+    match session.set_control("exposure_auto", ControlValue::Bool(false)) {
+        Ok(()) => Ok((true, None)),
+        Err(e @ (Error::NotSupportedByCamera { .. } | Error::NotExposedByBackend { .. })) => {
+            Ok((false, Some(e.to_string())))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Run a capture (plan §6 canonical order + §7 settle semantics).
+///
+/// `session_warm` comes from the registry take-out protocol: a freshly opened
+/// session must converge even when the request changes nothing.
+pub fn run_capture(
+    session: &mut dyn CameraSession,
+    session_warm: bool,
+    req: &CaptureRequest,
+    cfg: &SettleConfig,
+) -> Result<CaptureOutcome> {
+    // 1. Format first — a format change forces the cold path.
+    let current = session.active_format()?;
+    let format_changed = match &req.format {
+        Some(f) if !format_matches(f, &current) => {
+            session.set_format(f)?;
+            true
+        }
+        _ => false,
+    };
+
+    // 2. Controls before settle so the convergence window covers them (plan §6).
+    let mut controls_applied = Vec::new();
+    let mut controls_rejected = Vec::new();
+    let mut controls_affect_settle = false;
+    for (id, value) in &req.controls {
+        if is_settle_affecting(id) {
+            controls_affect_settle = true;
+        }
+        match session.set_control(id, value.clone()) {
+            Ok(()) => controls_applied.push(id.clone()),
+            Err(e) => controls_rejected.push((id.clone(), e.code().to_string())),
+        }
+    }
+
+    // 3. Warm determination (plan §7): an open session, unchanged format, and
+    // no focus/exposure-affecting control change.
+    let warm = session_warm && !format_changed && !controls_affect_settle;
+
+    let settle_ms_used: u64;
+    let mut exposure_locked = false;
+    let mut exposure_lock_reason: Option<String> = None;
+
+    let frame = if warm {
+        // Warm path: no convergence, no post-lock delay; best-effort lock.
+        if req.lock_exposure {
+            (exposure_locked, exposure_lock_reason) = try_lock_exposure(session)?;
+        }
+        // Freshness without PTS: discard one frame, keep the next (~50 ms apart).
+        grab_with_retries(session, cfg)?;
+        std::thread::sleep(Duration::from_millis(50));
+        settle_ms_used = 50;
+        grab_with_retries(session, cfg)?
+    } else {
+        // Cold path: converge → lock → post-lock delay → grab.
+        settle_ms_used = settle_discard(session, cfg.settle_ms, cfg.max_grab_retries)?;
+        if req.lock_exposure {
+            (exposure_locked, exposure_lock_reason) = try_lock_exposure(session)?;
+        }
+        std::thread::sleep(Duration::from_millis(cfg.lock_delay_ms));
+        grab_with_retries(session, cfg)?
+    };
+
+    let actual_format = session.active_format()?;
+    Ok(CaptureOutcome {
+        frame,
+        actual_format,
+        settle_ms_used,
+        exposure_locked,
+        exposure_lock_reason,
+        controls_applied,
+        controls_rejected,
+        warm,
+    })
+}
+
+/// Convergence-only pass for `open_camera` pre-warm (plan §6): no lock, no
+/// frame returned. Returns actual elapsed ms.
+pub fn settle_only(session: &mut dyn CameraSession, settle_ms: u64) -> Result<u64> {
+    settle_discard(session, settle_ms, 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::mock::MockSession;
+    use crate::backend::ValueType;
+
+    fn cold_cfg(settle_ms: u64) -> SettleConfig {
+        SettleConfig {
+            settle_ms,
+            lock_delay_ms: 0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cold_capture_settles_and_locks() {
+        let mut s = MockSession::new_small();
+        let req = CaptureRequest {
+            lock_exposure: true,
+            ..Default::default()
+        };
+        let out = run_capture(&mut s, false, &req, &cold_cfg(100)).unwrap();
+        assert!(out.settle_ms_used >= 100);
+        assert!(!out.warm);
+        assert!(out.exposure_locked);
+        assert!(out.exposure_lock_reason.is_none());
+        assert_eq!(out.actual_format.width, 64);
+        assert_eq!(out.frame.width, 64);
+    }
+
+    #[test]
+    fn retries_transient_grab_failures() {
+        let mut s = MockSession::new_small();
+        s.grab_failures_left = 2;
+        let req = CaptureRequest::default();
+        let out = run_capture(&mut s, false, &req, &cold_cfg(100)).unwrap();
+        assert!(s.grab_count >= 3);
+        assert_eq!(out.frame.height, 48);
+    }
+
+    #[test]
+    fn timeout_is_bounded() {
+        let mut s = MockSession::new_small();
+        s.grab_failures_left = usize::MAX / 2;
+        let cfg = SettleConfig {
+            settle_ms: 0,
+            lock_delay_ms: 0,
+            grab_budget: Duration::from_millis(200),
+            max_grab_retries: 3,
+        };
+        let req = CaptureRequest::default();
+        let t0 = Instant::now();
+        let err = run_capture(&mut s, false, &req, &cfg).unwrap_err();
+        assert_eq!(err.code(), "grab_timeout");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn warm_path_skips_settle_even_with_defaults() {
+        let mut s = MockSession::new_small();
+        let cfg = SettleConfig::default(); // settle_ms = 4500!
+        let req = CaptureRequest {
+            controls: vec![("brightness".into(), ControlValue::Int(60))],
+            lock_exposure: true,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let out = run_capture(&mut s, true, &req, &cfg).unwrap();
+        assert!(out.warm);
+        assert!(out.settle_ms_used < 500);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "warm capture slept through the cold settle"
+        );
+    }
+
+    #[test]
+    fn format_change_forces_cold() {
+        let mut s = MockSession::new_small();
+        let req = CaptureRequest {
+            format: Some(FormatRequest {
+                width: Some(1280),
+                height: Some(720),
+                fps: None,
+                fourcc: None,
+            }),
+            ..Default::default()
+        };
+        let out = run_capture(&mut s, true, &req, &cold_cfg(100)).unwrap();
+        assert!(!out.warm);
+        assert_eq!(out.actual_format.width, 1280);
+        assert_eq!(out.actual_format.height, 720);
+    }
+
+    #[test]
+    fn matching_partial_format_stays_warm() {
+        let mut s = MockSession::new_small(); // 64x48
+        let req = CaptureRequest {
+            format: Some(FormatRequest {
+                width: Some(64),
+                height: Some(48),
+                fps: None,
+                fourcc: None,
+            }),
+            ..Default::default()
+        };
+        let out = run_capture(&mut s, true, &req, &cold_cfg(100)).unwrap();
+        assert!(out.warm);
+    }
+
+    #[test]
+    fn focus_control_forces_cold() {
+        let mut s = MockSession::new_small();
+        let req = CaptureRequest {
+            controls: vec![("focus_auto".into(), ControlValue::Bool(false))],
+            ..Default::default()
+        };
+        let out = run_capture(&mut s, true, &req, &cold_cfg(100)).unwrap();
+        assert!(!out.warm);
+    }
+
+    #[test]
+    fn exposure_lock_unsupported_is_not_fatal() {
+        let mut s = MockSession::new_small();
+        s.controls.retain(|c| c.id != "exposure_auto");
+        let req = CaptureRequest {
+            lock_exposure: true,
+            ..Default::default()
+        };
+        let out = run_capture(&mut s, false, &req, &cold_cfg(100)).unwrap();
+        assert!(!out.exposure_locked);
+        assert!(out.exposure_lock_reason.is_some());
+    }
+
+    #[test]
+    fn rejected_control_does_not_abort() {
+        let mut s = MockSession::new_small();
+        let req = CaptureRequest {
+            controls: vec![("brightness".into(), ControlValue::Int(999))],
+            ..Default::default()
+        };
+        let out = run_capture(&mut s, false, &req, &cold_cfg(100)).unwrap();
+        assert!(out.controls_applied.is_empty());
+        assert_eq!(
+            out.controls_rejected,
+            vec![("brightness".to_string(), "out_of_range".to_string())]
+        );
+        // Value unchanged (mock rejected it).
+        let brightness = s.controls.iter().find(|c| c.id == "brightness").unwrap();
+        assert_eq!(brightness.current, Some(ControlValue::Int(50)));
+        assert_eq!(brightness.value_type, ValueType::Int);
+    }
+
+    #[test]
+    fn settle_only_reports_elapsed() {
+        let mut s = MockSession::new_small();
+        let used = settle_only(&mut s, 100).unwrap();
+        assert!(used >= 100);
+    }
+}

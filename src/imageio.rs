@@ -1,6 +1,181 @@
-//! Image encode/downscale (plan §3, §6) — implemented by the pipeline workstream.
+//! Image encode/downscale (plan §3, §6, §12).
 //!
-//! - Full-res file: PNG (lossless, CNC inspection default) into `<config>/captures`.
-//! - Inline: JPEG q≈85, downscaled to `max_inline_width` (default 1280,
-//!   bounds [64, 3840]) with the **triangle** resize filter (plan §12).
+//! - Full-res file: PNG (lossless default) into the captures dir.
+//! - Inline: JPEG q≈85, downscaled to `max_inline_width` with the **triangle**
+//!   resize filter; never upscales.
 //! - Encoding happens outside any registry lock (plan §6).
+
+use crate::backend::{Error, Frame, Result};
+use image::ImageEncoder;
+use std::path::{Path, PathBuf};
+
+fn rgb_image(frame: &Frame) -> Result<image::RgbImage> {
+    image::RgbImage::from_raw(frame.width, frame.height, frame.rgb.clone()).ok_or_else(|| {
+        Error::Backend(format!(
+            "frame buffer mismatch: {}x{} needs {} bytes, got {}",
+            frame.width,
+            frame.height,
+            (frame.width as usize) * (frame.height as usize) * 3,
+            frame.rgb.len()
+        ))
+    })
+}
+
+pub fn encode_png(frame: &Frame) -> Result<Vec<u8>> {
+    let img = rgb_image(frame)?;
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(
+            img.as_raw(),
+            frame.width,
+            frame.height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| Error::Backend(format!("png encode: {e}")))?;
+    Ok(out)
+}
+
+/// Encode a JPEG for inline display, downscaled to at most `max_width`
+/// (triangle filter, q≈85). Returns `(jpeg bytes, actual width)`.
+pub fn encode_jpeg_inline(frame: &Frame, max_width: u32) -> Result<(Vec<u8>, u32)> {
+    let img = rgb_image(frame)?;
+    let img = if frame.width > max_width {
+        let h = ((frame.height as f64) * (max_width as f64 / frame.width as f64))
+            .round()
+            .max(1.0) as u32;
+        image::imageops::resize(&img, max_width, h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let (w, h) = (img.width(), img.height());
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+        .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| Error::Backend(format!("jpeg encode: {e}")))?;
+    Ok((out, w))
+}
+
+/// Confined capture directory: `<config>/webcam-mcp/captures` (plan §6 —
+/// no model-supplied `dir?` parameter; writes stay under this root).
+pub struct CaptureDir {
+    root: PathBuf,
+}
+
+impl CaptureDir {
+    pub fn new(root: PathBuf) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Write a full-resolution PNG. `stem` is a file-stem only — separators,
+    /// `..`, and leading dots are rejected (`invalid_param`). The write goes
+    /// through a temp file + rename so a pre-existing symlink at the target
+    /// name is replaced, not followed (confinement, plan §6).
+    pub fn write_png(&self, frame: &Frame, stem: &str) -> Result<PathBuf> {
+        validate_stem(stem)?;
+        std::fs::create_dir_all(&self.root).map_err(|e| {
+            Error::Backend(format!("create captures dir {}: {e}", self.root.display()))
+        })?;
+        let root = std::fs::canonicalize(&self.root)
+            .map_err(|e| Error::Backend(format!("canonicalize {}: {e}", self.root.display())))?;
+        let bytes = encode_png(frame)?;
+        let tmp = root.join(format!(".{stem}.png.tmp"));
+        let final_path = root.join(format!("{stem}.png"));
+        std::fs::write(&tmp, bytes)
+            .map_err(|e| Error::Backend(format!("write {}: {e}", tmp.display())))?;
+        std::fs::rename(&tmp, &final_path)
+            .map_err(|e| Error::Backend(format!("rename {}: {e}", final_path.display())))?;
+        Ok(final_path)
+    }
+}
+
+fn validate_stem(stem: &str) -> Result<()> {
+    if stem.is_empty()
+        || stem.starts_with('.')
+        || stem.contains('/')
+        || stem.contains('\\')
+        || stem.contains("..")
+        || stem.contains('\0')
+    {
+        return Err(Error::InvalidParam(format!(
+            "invalid capture file stem: {stem:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn frame(w: u32, h: u32) -> Frame {
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for (i, px) in rgb.iter_mut().enumerate() {
+            *px = (i % 251) as u8;
+        }
+        Frame {
+            rgb,
+            width: w,
+            height: h,
+            captured_at: Instant::now(),
+            timestamp: None,
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("webcam-mcp-imageio-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn png_roundtrip() {
+        let f = frame(64, 48);
+        let bytes = encode_png(&f).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((img.width(), img.height()), (64, 48));
+    }
+
+    #[test]
+    fn inline_downscales_to_1280() {
+        let f = frame(1920, 1080);
+        let (bytes, w) = encode_jpeg_inline(&f, 1280).unwrap();
+        assert_eq!(w, 1280);
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8], "JPEG magic");
+        let img = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((img.width(), img.height()), (1280, 720));
+    }
+
+    #[test]
+    fn inline_never_upscales() {
+        let f = frame(640, 480);
+        let (_, w) = encode_jpeg_inline(&f, 1280).unwrap();
+        assert_eq!(w, 640);
+    }
+
+    #[test]
+    fn confinement_rejects_bad_stems_and_writes_good_ones() {
+        let dir = temp_dir("confine");
+        let cd = CaptureDir::new(dir.clone()).unwrap();
+        let f = frame(8, 8);
+        assert!(matches!(
+            cd.write_png(&f, "../evil"),
+            Err(Error::InvalidParam(_))
+        ));
+        assert!(matches!(
+            cd.write_png(&f, "a/b"),
+            Err(Error::InvalidParam(_))
+        ));
+        assert!(matches!(
+            cd.write_png(&f, ".hidden"),
+            Err(Error::InvalidParam(_))
+        ));
+        let p = cd.write_png(&f, "ok-stem").unwrap();
+        assert!(p.starts_with(std::fs::canonicalize(&dir).unwrap()));
+        assert!(p.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

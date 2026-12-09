@@ -243,14 +243,10 @@ impl CaptureBackendTrait for AVFoundationCaptureDevice {
     }
 
     fn open_stream(&mut self) -> Result<(), NokhwaError> {
-        self.refresh_camera_format()?;
-
         let input = AVCaptureDeviceInput::new(&self.device)?;
         let session = AVCaptureSession::new();
         session.begin_configuration();
         session.add_input(&input)?;
-
-        self.device.set_all(self.format)?; // hurr durr im an apple api and im fucking dumb hurr durr
 
         let bufname = &self.buffer_name;
         let videocallback = AVCaptureVideoCallback::new(bufname, &self.fbufsnd)?;
@@ -260,6 +256,15 @@ impl CaptureBackendTrait for AVFoundationCaptureDevice {
         session.add_output(&output)?;
         session.commit_configuration();
         session.start()?;
+
+        // Patched by webcam-mcp: the session's default preset overrides the
+        // device format on commit (and the old pre-commit refresh here threw
+        // away the requested format). The proven recipe — see capture.swift —
+        // is to set `activeFormat` after the session is running.
+        if let Err(e) = self.device.set_all(self.format) {
+            session.stop();
+            return Err(e);
+        }
 
         self.dev_input = Some(input);
         self.session = Some(session);
@@ -285,21 +290,39 @@ impl CaptureBackendTrait for AVFoundationCaptureDevice {
     fn frame(&mut self) -> Result<Buffer, NokhwaError> {
         self.refresh_camera_format()?;
         let cfmt = self.camera_format();
-        let (bytes, _fmt, capture_ts) = self
+        // Patched by webcam-mcp: bounded wait. A stalled or unplugged device
+        // must not block the capture task forever (the pipeline owns the
+        // retry/deadline policy and maps a timeout to `grab_timeout`).
+        let (bytes, _fmt, capture_ts) = match self
             .frame_buffer_receiver
-            .recv()
-            .map_err(|why| NokhwaError::ReadFrameError(why.to_string()))?;
+            .recv_timeout(Duration::from_secs(2))
+        {
+            Ok(v) => v,
+            Err(flume::RecvTimeoutError::Timeout) => {
+                return Err(NokhwaError::ReadFrameError("timeout".to_string()))
+            }
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                return Err(NokhwaError::ReadFrameError("disconnected".to_string()))
+            }
+        };
         let buffer = Buffer::with_timestamp(cfmt.resolution(), &bytes, cfmt.format(), capture_ts);
         let _ = self.frame_buffer_receiver.drain();
         Ok(buffer)
     }
 
     fn frame_raw(&mut self) -> Result<Cow<'_, [u8]>, NokhwaError> {
-        let result = match self.frame_buffer_receiver.recv() {
+        match self
+            .frame_buffer_receiver
+            .recv_timeout(Duration::from_secs(2))
+        {
             Ok(recv) => Ok(Cow::from(recv.0)),
-            Err(why) => Err(NokhwaError::ReadFrameError(why.to_string())),
-        };
-        result
+            Err(flume::RecvTimeoutError::Timeout) => {
+                Err(NokhwaError::ReadFrameError("timeout".to_string()))
+            }
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                Err(NokhwaError::ReadFrameError("disconnected".to_string()))
+            }
+        }
     }
 
     fn stop_stream(&mut self) -> Result<(), NokhwaError> {

@@ -186,6 +186,15 @@ pub struct Frame {
     pub timestamp: Option<Instant>,
 }
 
+/// Controls whose change invalidates a settled session: focus/exposure/zoom
+/// move the lens or the auto-exposure loop, white balance changes the color
+/// pipeline. Used by the pipeline and by `set_camera_settings`.
+pub fn is_settle_affecting(id: &str) -> bool {
+    matches!(id, "zoom_digital" | "whitebalance_auto")
+        || id.starts_with("focus")
+        || id.starts_with("exposure")
+}
+
 /// Canonical FourCC for comparisons: requests accept the common aliases
 /// (`MJPG`, `YUY2`) while devices report the canonical form (`MJPEG`, `YUYV`).
 fn canonical_fourcc(s: &str) -> String {

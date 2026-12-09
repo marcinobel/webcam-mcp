@@ -346,7 +346,16 @@ mod internal {
     }
 
     fn nsstr_to_str<'a>(nsstr: *mut Object) -> Cow<'a, str> {
-        let data = unsafe { CStr::from_ptr(nsstr.UTF8String()) };
+        // Patched by webcam-mcp: a disconnected device can hand back nil
+        // (activeFormat / mediaType); CStr::from_ptr(null) is UB.
+        if nsstr.is_null() {
+            return Cow::Borrowed("");
+        }
+        let utf8: *const std::os::raw::c_char = unsafe { msg_send![nsstr, UTF8String] };
+        if utf8.is_null() {
+            return Cow::Borrowed("");
+        }
+        let data = unsafe { CStr::from_ptr(utf8) };
         data.to_string_lossy()
     }
 
@@ -1001,7 +1010,7 @@ mod internal {
             }
         }
 
-        pub fn lock(&self) -> Result<(), NokhwaError> {
+        pub fn lock(&mut self) -> Result<(), NokhwaError> {
             if self.locked {
                 return Ok(());
             }
@@ -1013,21 +1022,16 @@ mod internal {
             }
             let err_ptr: *mut c_void = std::ptr::null_mut();
             let accepted: BOOL = unsafe { msg_send![self.inner, lockForConfiguration: err_ptr] };
-            if !err_ptr.is_null() {
-                return Err(NokhwaError::SetPropertyError {
-                    property: "lockForConfiguration".to_string(),
-                    value: "Locked".to_string(),
-                    error: "Cannot lock for configuration".to_string(),
-                });
-            }
-            // Space these out for debug purposes
-            if !accepted == YES {
+            if accepted != YES {
                 return Err(NokhwaError::SetPropertyError {
                     property: "lockForConfiguration".to_string(),
                     value: "Locked".to_string(),
                     error: "Lock Rejected".to_string(),
                 });
             }
+            // Patched by webcam-mcp: record the lock so `unlock` (and Drop)
+            // actually releases it. Upstream never set this flag.
+            self.locked = true;
             Ok(())
         }
 
@@ -1041,6 +1045,13 @@ mod internal {
         // thank you ffmpeg
         pub fn set_all(&mut self, descriptor: CameraFormat) -> Result<(), NokhwaError> {
             self.lock()?;
+            // Patched by webcam-mcp: every error path must release the lock.
+            let result = self.set_all_locked(descriptor);
+            self.unlock();
+            result
+        }
+
+        fn set_all_locked(&mut self, descriptor: CameraFormat) -> Result<(), NokhwaError> {
             let format_list = try_ns_arr_to_vec::<AVCaptureDeviceFormat, NokhwaError>(unsafe {
                 msg_send![self.inner, formats]
             })?;
@@ -1093,7 +1104,6 @@ mod internal {
             let _: () = unsafe {
                 msg_send![self.inner, setValue:min_frame_duration forKey:active_video_max_frame_duration]
             };
-            self.unlock();
             Ok(())
         }
 
@@ -2277,6 +2287,13 @@ mod internal {
 
         pub fn active_format(&self) -> Result<CameraFormat, NokhwaError> {
             let af: *mut Object = unsafe { msg_send![self.inner, activeFormat] };
+            // Patched by webcam-mcp: a disconnected device returns nil.
+            if af.is_null() {
+                return Err(NokhwaError::GetPropertyError {
+                    property: "activeFormat".to_string(),
+                    error: "No active format (device disconnected?)".to_string(),
+                });
+            }
             let avf_format = AVCaptureDeviceFormat::try_from(af)?;
             let resolution = avf_format.resolution;
             let fourcc = avf_format.fourcc;

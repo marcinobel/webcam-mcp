@@ -21,9 +21,40 @@ pub const INLINE_WIDTH_DEFAULT: u32 = 1280;
 pub const INLINE_WIDTH_MIN: u32 = 64;
 pub const INLINE_WIDTH_MAX: u32 = 3_840;
 pub const CONTROLS_MAX: usize = 32;
+pub const FORMAT_MAX_DIM: u32 = 16_384;
+pub const FORMAT_FPS_MIN: f64 = 0.1;
+pub const FORMAT_FPS_MAX: f64 = 240.0;
 
 fn invalid(msg: String) -> crate::backend::Error {
     crate::backend::Error::InvalidParam(msg)
+}
+
+fn validate_format(format: Option<&FormatRequest>) -> crate::backend::Result<()> {
+    let Some(f) = format else {
+        return Ok(());
+    };
+    if let Some(w) = f.width {
+        if !(1..=FORMAT_MAX_DIM).contains(&w) {
+            return Err(invalid(format!(
+                "format.width must be in [1, {FORMAT_MAX_DIM}], got {w}"
+            )));
+        }
+    }
+    if let Some(h) = f.height {
+        if !(1..=FORMAT_MAX_DIM).contains(&h) {
+            return Err(invalid(format!(
+                "format.height must be in [1, {FORMAT_MAX_DIM}], got {h}"
+            )));
+        }
+    }
+    if let Some(fps) = f.fps {
+        if !fps.is_finite() || !(FORMAT_FPS_MIN..=FORMAT_FPS_MAX).contains(&fps) {
+            return Err(invalid(format!(
+                "format.fps must be a finite number in [{FORMAT_FPS_MIN}, {FORMAT_FPS_MAX}], got {fps}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_settle(ms: Option<u64>) -> crate::backend::Result<()> {
@@ -84,7 +115,8 @@ pub struct OpenCameraArgs {
 
 impl OpenCameraArgs {
     pub fn validate(&self) -> crate::backend::Result<()> {
-        validate_settle(self.settle_ms)
+        validate_settle(self.settle_ms)?;
+        validate_format(self.format.as_ref())
     }
 
     pub fn effective_settle_ms(&self) -> u64 {
@@ -138,6 +170,7 @@ pub struct CapturePhotoArgs {
 impl CapturePhotoArgs {
     pub fn validate(&self) -> crate::backend::Result<()> {
         validate_settle(self.settle_ms)?;
+        validate_format(self.format.as_ref())?;
         if let Some(w) = self.max_inline_width {
             if !(INLINE_WIDTH_MIN..=INLINE_WIDTH_MAX).contains(&w) {
                 return Err(invalid(format!(

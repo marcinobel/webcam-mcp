@@ -62,11 +62,23 @@ impl Profiles {
         std::fs::create_dir_all(dir)
             .map_err(|e| Error::Backend(format!("create config dir {}: {e}", dir.display())))?;
         let path = Self::path_in(dir);
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_file_name(format!(
+            "{}.{}.tmp",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        ));
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| Error::Backend(format!("serialize profiles: {e}")))?;
-        std::fs::write(&tmp, text)
+        // `create_new` refuses to follow a pre-existing symlink at the temp path.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| Error::Backend(format!("create {}: {e}", tmp.display())))?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())
             .map_err(|e| Error::Backend(format!("write {}: {e}", tmp.display())))?;
+        drop(file);
         std::fs::rename(&tmp, &path)
             .map_err(|e| Error::Backend(format!("rename {}: {e}", path.display())))?;
         Ok(())

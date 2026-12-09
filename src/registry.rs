@@ -12,7 +12,7 @@
 
 use crate::backend::{
     ActiveFormat, CameraBackend, CameraDescriptor, CameraSession, ControlDescriptor, ControlValue,
-    Error, Result,
+    Error, FormatRequest, Result,
 };
 use crate::profiles::{Profile, Profiles};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -89,6 +89,9 @@ struct CameraEntry {
 struct SessionEntry {
     session: Box<dyn CameraSession + Send>,
     opened_at: Instant,
+    /// The session has converged (cold settle or pre-warm) and no
+    /// settle-affecting change happened since. "Warm" captures require this.
+    settled: bool,
 }
 
 #[derive(Default)]
@@ -107,6 +110,8 @@ pub struct Registry {
     cfg: RegistryConfig,
     state: Mutex<State>,
     profiles: Mutex<Profiles>,
+    /// Serializes `profiles.json` writes (which run in `spawn_blocking`).
+    persist_lock: Mutex<()>,
 }
 
 impl Registry {
@@ -117,6 +122,7 @@ impl Registry {
             cfg,
             state: Mutex::new(State::default()),
             profiles: Mutex::new(profiles),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -233,20 +239,33 @@ impl Registry {
             });
         }
 
-        // Sessions for cameras that vanished are dropped (camera now offline).
-        state
-            .sessions
-            .retain(|name, _| cameras.iter().any(|c| c.present && &c.name == name));
+        // Sessions for cameras that vanished are closed after the state lock is
+        // released: dropping a Camera stops its stream (blocking I/O).
+        let mut gone: Vec<Box<dyn CameraSession + Send>> = Vec::new();
+        let mut kept = HashMap::new();
+        for (name, entry) in state.sessions.drain() {
+            if cameras.iter().any(|c| c.present && c.name == name) {
+                kept.insert(name, entry);
+            } else {
+                gone.push(entry.session);
+            }
+        }
+        state.sessions = kept;
         state.cameras = cameras;
 
         let snapshot = profiles.clone();
         drop(state);
         drop(profiles);
 
+        if !gone.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                for mut session in gone {
+                    let _ = session.close();
+                }
+            });
+        }
         if profiles_changed {
-            if let Err(e) = snapshot.save(&self.cfg.config_dir) {
-                tracing::warn!(error = %e, "could not persist profile bindings");
-            }
+            self.save_profiles(snapshot).await;
         }
         Ok(())
     }
@@ -261,6 +280,12 @@ impl Registry {
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// Enumeration was refused by macOS TCC; tools should answer `tcc_denied`
+    /// rather than an empty camera list.
+    pub async fn tcc_denied(&self) -> bool {
+        self.state.lock().await.tcc_denied
     }
 
     /// Resolution order (plan §5): registry name → unique string →
@@ -293,12 +318,55 @@ impl Registry {
     /// Take-out protocol: resolve → reserve (busy + global cap) → open-or-take
     /// in `spawn_blocking` → restore/evict. The registry lock is never held
     /// across the blocking work.
+    ///
+    /// The `warm` passed to `f` means "already open **and settled**": a session
+    /// opened by a settings read has not converged and must not take the warm
+    /// capture path.
     pub async fn capture<T, F>(&self, reference: &str, f: F) -> Result<(T, bool)>
     where
         T: Send + 'static,
         F: FnOnce(&mut dyn CameraSession, bool) -> Result<T> + Send + 'static,
     {
-        let (entry, session, warm) = {
+        self.capture_inner(reference, false, None, f).await
+    }
+
+    /// Like [`capture`](Self::capture), but a successful call leaves the
+    /// session settled (the caller ran the settle pipeline or pre-warm).
+    pub async fn capture_settling<T, F>(&self, reference: &str, f: F) -> Result<(T, bool)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut dyn CameraSession, bool) -> Result<T> + Send + 'static,
+    {
+        self.capture_inner(reference, true, None, f).await
+    }
+
+    /// Settling capture that opens a cold session with `format` already applied
+    /// (avoids open-at-default followed by a format rebuild).
+    pub async fn capture_settling_with_format<T, F>(
+        &self,
+        reference: &str,
+        format: Option<FormatRequest>,
+        f: F,
+    ) -> Result<(T, bool)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut dyn CameraSession, bool) -> Result<T> + Send + 'static,
+    {
+        self.capture_inner(reference, true, format, f).await
+    }
+
+    async fn capture_inner<T, F>(
+        &self,
+        reference: &str,
+        settle_after: bool,
+        open_format: Option<FormatRequest>,
+        f: F,
+    ) -> Result<(T, bool)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut dyn CameraSession, bool) -> Result<T> + Send + 'static,
+    {
+        let (entry, session, warm, settled_before) = {
             let mut state = self.state.lock().await;
             let entry = self.resolve_locked(&state, reference)?.clone();
             if !entry.present {
@@ -318,9 +386,12 @@ impl Registry {
             }
             state.busy.insert(entry.name.clone());
             state.in_flight += 1;
-            let session = state.sessions.remove(&entry.name).map(|e| e.session);
-            let warm = session.is_some();
-            (entry, session, warm)
+            let (session, settled_before) = match state.sessions.remove(&entry.name) {
+                Some(e) => (Some(e.session), e.settled),
+                None => (None, false),
+            };
+            let warm = session.is_some() && settled_before;
+            (entry, session, warm, settled_before)
         };
 
         let backend = self.backend.clone();
@@ -333,7 +404,12 @@ impl Registry {
         let joined = tokio::task::spawn_blocking(move || {
             let mut session = match session {
                 Some(s) => s,
-                None => open_session(backend.as_ref(), &descriptor, profile.as_ref())?,
+                None => open_session(
+                    backend.as_ref(),
+                    &descriptor,
+                    profile.as_ref(),
+                    open_format.as_ref(),
+                )?,
             };
             match f(session.as_mut(), warm) {
                 Ok(value) => Ok((value, Some(session))),
@@ -353,6 +429,7 @@ impl Registry {
         };
 
         let mut evicted: Option<Box<dyn CameraSession + Send>> = None;
+        let settled_after = settle_after || settled_before;
         let out = {
             let mut state = self.state.lock().await;
             state.busy.remove(&entry.name);
@@ -368,6 +445,7 @@ impl Registry {
                                 SessionEntry {
                                     session: s,
                                     opened_at: Instant::now(),
+                                    settled: settled_after,
                                 },
                             );
                             while state.sessions.len() > self.cfg.warm_cap {
@@ -433,7 +511,7 @@ impl Registry {
     ) -> Result<SettingsOutcome> {
         let (outcome, _) = self
             .capture(reference, move |s, _| {
-                let before = s.controls().unwrap_or_default();
+                let before = s.controls()?;
                 let mut applied = Vec::new();
                 let mut rejected = Vec::new();
                 for (id, value) in &controls {
@@ -460,8 +538,17 @@ impl Registry {
             })
             .await?;
 
+        let name = self.resolve(reference).await?.name;
+        // A focus/exposure/zoom/WB change invalidates the settled state; an
+        // unchanged value does not.
+        let unsettled = outcome
+            .applied
+            .iter()
+            .any(|c| c.old.as_ref() != Some(&c.new) && crate::backend::is_settle_affecting(&c.id));
+        if unsettled {
+            self.mark_unsettled(&name).await;
+        }
         if persist && !outcome.applied.is_empty() {
-            let name = self.resolve(reference).await?.name;
             let values: Vec<(String, ControlValue)> = outcome
                 .applied
                 .iter()
@@ -472,22 +559,42 @@ impl Registry {
         Ok(outcome)
     }
 
+    /// Mark a warm session as needing convergence (a settle-affecting control
+    /// was applied outside the capture pipeline).
+    async fn mark_unsettled(&self, name: &str) {
+        let mut state = self.state.lock().await;
+        if let Some(entry) = state.sessions.get_mut(name) {
+            entry.settled = false;
+        }
+    }
+
     /// Persist already-applied control values to `profiles.json` (best effort).
     /// Shared by `set_camera_settings(persist)` and `capture_photo(persist_controls)`.
     pub async fn persist_controls(&self, name: &str, controls: &[(String, ControlValue)]) {
         if controls.is_empty() {
             return;
         }
-        let mut profiles = self.profiles.lock().await;
-        if let Some(p) = profiles.get_mut(name) {
+        let snapshot = {
+            let mut profiles = self.profiles.lock().await;
+            let Some(p) = profiles.get_mut(name) else {
+                return;
+            };
             for (id, value) in controls {
                 p.controls.insert(id.clone(), value.clone());
             }
-            let snapshot = (*profiles).clone();
-            drop(profiles);
-            if let Err(e) = snapshot.save(&self.cfg.config_dir) {
-                tracing::warn!(error = %e, "could not persist control values");
-            }
+            (*profiles).clone()
+        };
+        self.save_profiles(snapshot).await;
+    }
+
+    /// Serialize profile saves and run them off the reactor.
+    async fn save_profiles(&self, snapshot: Profiles) {
+        let _guard = self.persist_lock.lock().await;
+        let dir = self.cfg.config_dir.clone();
+        match tokio::task::spawn_blocking(move || snapshot.save(&dir)).await {
+            Ok(Err(e)) => tracing::warn!(error = %e, "could not persist profiles"),
+            Err(e) => tracing::warn!(error = %e, "profile save task failed"),
+            Ok(Ok(())) => {}
         }
     }
 
@@ -584,7 +691,9 @@ impl Registry {
     fn summary(state: &State, entry: &CameraEntry) -> CameraSummary {
         let status = if !entry.present {
             CameraStatus::Offline
-        } else if state.sessions.contains_key(&entry.name) {
+        } else if state.sessions.contains_key(&entry.name) || state.busy.contains(&entry.name) {
+            // A capture takes its session out of the map; report the camera as
+            // open while it is in flight rather than "closed".
             CameraStatus::Open
         } else {
             CameraStatus::Closed
@@ -604,8 +713,12 @@ fn open_session(
     backend: &dyn CameraBackend,
     d: &CameraDescriptor,
     profile: Option<&Profile>,
+    format: Option<&FormatRequest>,
 ) -> Result<Box<dyn CameraSession + Send>> {
-    let mut session = backend.open(d, profile.and_then(|p| p.format.as_ref()))?;
+    // A caller-provided format wins over the persisted profile so a cold
+    // capture does not open at the profile format and immediately rebuild.
+    let fmt = format.or_else(|| profile.and_then(|p| p.format.as_ref()));
+    let mut session = backend.open(d, fmt)?;
     if let Some(p) = profile {
         for (id, value) in &p.controls {
             if let Err(e) = session.set_control(id, value.clone()) {
@@ -717,8 +830,9 @@ mod tests {
     #[tokio::test]
     async fn warm_reuse_opens_once() {
         let (reg, backend) = registry("warm").await;
+        // The first call settles the session; the second must reuse it.
         let (_, warm1) = reg
-            .capture("macbook-pro-camera", |s, _| s.active_format())
+            .capture_settling("macbook-pro-camera", |s, _| s.active_format())
             .await
             .unwrap();
         let (_, warm2) = reg

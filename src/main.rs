@@ -215,9 +215,10 @@ async fn cmd_capture(
         settle_ms,
         ..SettleConfig::default()
     };
+    let open_format = req.format.clone();
     let outcome = app
         .registry
-        .capture(&summary.name, move |session, warm| {
+        .capture_settling_with_format(&summary.name, open_format, move |session, warm| {
             pipeline::run_capture(session, warm, &req, &settle)
         })
         .await?

@@ -405,9 +405,13 @@ changed the design:
   with a two-slot queue and a non-blocking send (`vendor/README.md`); an idle-RSS regression
   test guards it. The cold path flushes the queue after the post-lock delay so the shot is
   fresh (nokhwa's `frame()` returns the oldest queued frame).
-- **Frame rate is promoted on stream open.** `open_stream` refreshes the format and re-applies
-  the range maximum, so an S600 asked for 1920x1080@30 runs at 60. The reported `fps` comes
-  from `activeVideoMinFrameDuration`, so metadata states what the device is doing.
+- **The session preset overrides the requested format.** `AVCaptureSession` applies its
+  default preset (1080p) at `commitConfiguration`, silently undoing an `activeFormat` set
+  before the session starts — every capture came back 1920x1080 even for a 640x480 request,
+  and `open_stream`'s pre-open `refresh_camera_format()` also discarded the request. The
+  vendored `open_stream` now applies the format after `start()` (the proven `capture.swift`
+  recipe). `active_format()` reads the device, so responses state what actually runs; the
+  reported `fps` comes from `activeVideoMinFrameDuration`, not the advertised range maximum.
 
 Wire-shape deviations from §6, kept because they are simpler for clients: `status` serializes
 lowercase (`open`/`closed`/`offline`); `capture_photo.controls_applied` is a list of ids;

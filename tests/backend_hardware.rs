@@ -91,6 +91,11 @@ fn grab_single_frame() {
     let mut session = backend.open(cam, Some(&fmt)).expect("open camera");
     let actual = session.active_format().expect("active format");
     println!("Active format: {actual:?}");
+    assert_eq!(
+        (actual.width, actual.height),
+        (640, 480),
+        "requested format was not applied"
+    );
     let t0 = Instant::now();
     let frame = session.grab().expect("grab frame");
     let dt = t0.elapsed();
@@ -100,6 +105,11 @@ fn grab_single_frame() {
         frame.height,
         frame.rgb.len(),
         dt
+    );
+    assert_eq!(
+        (frame.width, frame.height),
+        (640, 480),
+        "frames do not match the requested format"
     );
     assert!(frame.width > 0 && frame.height > 0);
     assert_eq!(frame.rgb.len(), (frame.width * frame.height * 3) as usize);

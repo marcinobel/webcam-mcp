@@ -146,6 +146,7 @@ fn map_err(e: NokhwaError) -> Error {
             if el.contains("read only")
                 || el.contains("disabled")
                 || el.contains("not supported")
+                || el.contains("unsupported")
                 || el.contains("does not exist")
             {
                 Error::NotSupportedByCamera {
@@ -173,9 +174,13 @@ fn map_err(e: NokhwaError) -> Error {
                 Error::GrabTimeout
             }
         }
-        NokhwaError::OpenDeviceError(_, _) | NokhwaError::OpenStreamError(_) => {
+        NokhwaError::GetPropertyError { property, .. } if property == "activeFormat" => {
             Error::DeviceOffline(full)
         }
+        NokhwaError::OpenDeviceError(_, _) => Error::DeviceOffline(full),
+        // The device exists but the stream could not start (another app grabbed
+        // it, or the session was interrupted): transient, not offline.
+        NokhwaError::OpenStreamError(_) => Error::DeviceBusy(full),
         _ => Error::Backend(full),
     }
 }
@@ -213,7 +218,9 @@ fn control_id(k: KnownCameraControl) -> Option<&'static str> {
     {
         match k {
             KnownCameraControl::Brightness => return Some("iso"),
-            KnownCameraControl::Gamma => return Some("exposure_duration"),
+            // Exposure duration is reported in raw CMTime value units without
+            // its timescale — not usable, so do not advertise it.
+            KnownCameraControl::Gamma => return None,
             KnownCameraControl::Iris => return Some("lens_aperture"),
             KnownCameraControl::BacklightComp => return Some("low_light_comp"),
             KnownCameraControl::Other(0) | KnownCameraControl::Other(2) => return None, // POI (Point)
@@ -291,17 +298,40 @@ fn is_mode_control(k: KnownCameraControl) -> bool {
     )
 }
 
+/// Controls this backend can actually write on the current platform. Anything
+/// else is readable but must not advertise `manual_supported`.
+fn backend_can_write(id: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            id,
+            "focus_auto"
+                | "exposure_auto"
+                | "whitebalance_auto"
+                | "focus_manual"
+                | "zoom_digital"
+                | "exposure_target_bias"
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        true
+    }
+}
+
 fn control_descriptor(c: &CameraControl) -> Option<ControlDescriptor> {
     let id = control_id(c.control())?.to_string();
     let label = c.name().to_string();
-    // Honest capabilities: a read-only/disabled control is readable but not
-    // settable, so `manual_supported` must be false.
-    let writable = !c.flag().iter().any(|f| {
-        matches!(
-            f,
-            KnownCameraControlFlag::ReadOnly | KnownCameraControlFlag::Disabled
-        )
-    });
+    // Honest capabilities: a read-only/disabled control, or one the macOS write
+    // layer does not implement, is readable but not settable.
+    let writable = backend_can_write(&id)
+        && !c.flag().iter().any(|f| {
+            matches!(
+                f,
+                KnownCameraControlFlag::ReadOnly | KnownCameraControlFlag::Disabled
+            )
+        });
     match c.description() {
         ControlValueDescription::Enum {
             value,
@@ -468,15 +498,30 @@ impl CameraBackend for NokhwaBackend {
         ensure_initialized()?;
         let index = device_key(d);
         let formats = device_formats(&index)?;
-        // Controls require a live Camera object. Build it with a format the
-        // device will accept — no stream is opened.
-        let camera = build_camera(&index, &formats, None, None)?;
-        let controls = camera
-            .camera_controls()
-            .map_err(map_err)?
-            .iter()
-            .filter_map(control_descriptor)
-            .collect();
+        // Read controls without constructing a Camera: `Camera::new` applies a
+        // format (set_all), which would reconfigure a camera that is currently
+        // streaming for another session.
+        #[cfg(target_os = "macos")]
+        let controls = {
+            use nokhwa_bindings_macos::AVCaptureDevice;
+            AVCaptureDevice::new(&index)
+                .map_err(map_err)?
+                .get_controls()
+                .map_err(map_err)?
+                .iter()
+                .filter_map(control_descriptor)
+                .collect()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let controls = {
+            let camera = build_camera(&index, &formats, None, None)?;
+            camera
+                .camera_controls()
+                .map_err(map_err)?
+                .iter()
+                .filter_map(control_descriptor)
+                .collect()
+        };
         let caps = Capabilities {
             formats: formats.iter().map(format_descriptor).collect(),
             controls,
@@ -497,9 +542,6 @@ impl CameraBackend for NokhwaBackend {
         let formats = device_formats(&index)?;
         let mut camera = build_camera(&index, &formats, fmt, None)?;
         camera.open_stream().map_err(map_err)?;
-        // open_stream re-applies the format through set_all (one leaked lock).
-        #[cfg(target_os = "macos")]
-        avf::unlock(&index);
         // Cache capabilities from the live session for later list_cameras calls.
         if let Ok(controls) = camera.camera_controls() {
             let caps = Capabilities {
@@ -517,6 +559,19 @@ impl CameraBackend for NokhwaBackend {
             applied: fmt.cloned(),
         }))
     }
+}
+
+/// Whether the device still resolves by its stable handle. Used to turn a read
+/// timeout on a vanished camera into `device_offline` instead of `grab_timeout`.
+#[cfg(target_os = "macos")]
+fn device_alive(index: &CameraIndex) -> bool {
+    use nokhwa_bindings_macos::AVCaptureDevice;
+    AVCaptureDevice::new(index).is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn device_alive(_index: &CameraIndex) -> bool {
+    true
 }
 
 /// Stable device handle for opening: the AVFoundation uniqueID when the
@@ -537,10 +592,6 @@ fn new_camera(index: &CameraIndex, format: CameraFormat) -> Result<Camera> {
         RequestedFormat::with_formats(RequestedFormatType::Exact(format), WANTED_FORMATS),
     )
     .map_err(map_err)?;
-    // Camera::new's set_all takes lockForConfiguration and the bindings' unlock
-    // is a no-op; balance it so other apps can reconfigure the camera.
-    #[cfg(target_os = "macos")]
-    avf::unlock(index);
     Ok(camera)
 }
 
@@ -832,22 +883,42 @@ impl CameraSession for NokhwaSession {
         drop(self.camera.take());
         let mut camera = build_camera(&self.index, &formats, Some(f), Some(current))?;
         camera.open_stream().map_err(map_err)?;
-        #[cfg(target_os = "macos")]
-        avf::unlock(&self.index);
         self.camera = Some(camera);
         self.applied = Some(f.clone());
         self.active_format()
     }
 
     fn format_satisfied(&mut self, f: &FormatRequest) -> Result<bool> {
-        Ok(self
+        // A repeated request is satisfied even when the device promoted fps or
+        // reports a canonical FourCC; a partial request that the device's
+        // actual format already satisfies must not force a rebuild either.
+        if self
             .applied
             .as_ref()
-            .is_some_and(|applied| crate::backend::format_requests_equal(applied, f)))
+            .is_some_and(|applied| crate::backend::format_requests_equal(applied, f))
+        {
+            return Ok(true);
+        }
+        Ok(crate::backend::format_request_matches(
+            f,
+            &self.active_format()?,
+        ))
     }
 
     fn grab(&mut self) -> Result<Frame> {
-        let buf = self.cam()?.frame().map_err(map_err)?;
+        let grabbed = self.cam()?.frame().map_err(map_err);
+        let buf = match grabbed {
+            Ok(buf) => buf,
+            // A read timeout on a device that no longer resolves is an unplug,
+            // not a slow frame.
+            Err(Error::GrabTimeout) if !device_alive(&self.index) => {
+                return Err(Error::DeviceOffline(format!(
+                    "camera '{}' stopped delivering frames and is no longer present",
+                    self.label
+                )))
+            }
+            Err(e) => return Err(e),
+        };
         let res = buf.resolution();
         let (rgb, width, height) = frame_to_rgb(
             buf.buffer(),
@@ -978,22 +1049,6 @@ mod avf {
         }
     }
 
-    /// Release one `lockForConfiguration` held by this process.
-    ///
-    /// The bindings' `unlock()` only sends `unlockForConfiguration` when their
-    /// `locked` flag is set, and `lock()` never sets it — so every
-    /// `set_all`/`open_stream` leaves the device locked. We balance our own
-    /// locks and the two the bindings leak per opened stream directly.
-    pub(super) fn unlock(index: &CameraIndex) {
-        if let Ok(dev) = AVCaptureDevice::new(index) {
-            let _: () = unsafe { msg_send![dev.inner(), unlockForConfiguration] };
-        }
-    }
-
-    fn unlock_now(dev: &AVCaptureDevice) {
-        let _: () = unsafe { msg_send![dev.inner(), unlockForConfiguration] };
-    }
-
     fn mode_supported(dev: &AVCaptureDevice, mode: Mode, value: i64) -> bool {
         let inner = dev.inner();
         let ok: BOOL = unsafe {
@@ -1042,7 +1097,7 @@ mod avf {
                 }
             }
         }
-        unlock_now(dev);
+        dev.unlock();
         Ok(())
     }
 
@@ -1067,7 +1122,7 @@ mod avf {
         let _: () = unsafe {
             msg_send![dev.inner(), setFocusModeLockedWithLensPosition: pos as f32 completionHandler: std::ptr::null_mut::<Object>()]
         };
-        unlock_now(dev);
+        dev.unlock();
         Ok(())
     }
 
@@ -1084,7 +1139,7 @@ mod avf {
         }
         dev.lock().map_err(map_err)?;
         let _: () = unsafe { msg_send![dev.inner(), setVideoZoomFactor: factor] };
-        unlock_now(dev);
+        dev.unlock();
         Ok(())
     }
 
@@ -1103,7 +1158,7 @@ mod avf {
         let _: () = unsafe {
             msg_send![dev.inner(), setExposureTargetBias: bias as f32 completionHandler: std::ptr::null_mut::<Object>()]
         };
-        unlock_now(dev);
+        dev.unlock();
         Ok(())
     }
 }
@@ -1255,10 +1310,9 @@ mod tests {
         // The bindings' enum names are misleading on macOS: Brightness is ISO,
         // Gamma is exposure duration, Iris is the read-only lens aperture.
         assert_eq!(control_id(KnownCameraControl::Brightness), Some("iso"));
-        assert_eq!(
-            control_id(KnownCameraControl::Gamma),
-            Some("exposure_duration")
-        );
+        // Exposure duration is raw CMTime units without a timescale — not
+        // advertised (see control_id).
+        assert_eq!(control_id(KnownCameraControl::Gamma), None);
         assert_eq!(control_id(KnownCameraControl::Iris), Some("lens_aperture"));
         assert_eq!(
             control_id(KnownCameraControl::Other(1)),

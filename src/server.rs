@@ -54,6 +54,50 @@ fn schema_arc<T: schemars::JsonSchema>() -> Arc<serde_json::Map<String, serde_js
     Arc::new(value.as_object().expect("schema is an object").clone())
 }
 
+/// schemars 1 does not emit `maxProperties` for maps, so the controls cap is
+/// declared explicitly in every tool input schema that accepts a controls map.
+fn annotate_controls_cap(v: &mut serde_json::Value) {
+    fn walk(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if map.contains_key("additionalProperties") {
+                    map.insert(
+                        "maxProperties".into(),
+                        serde_json::json!(crate::tools::schema::CONTROLS_MAX),
+                    );
+                }
+                for child in map.values_mut() {
+                    walk(child);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(controls) = v
+        .get_mut("properties")
+        .and_then(|p| p.as_object_mut())
+        .and_then(|p| p.get_mut("controls"))
+    {
+        walk(controls);
+    }
+}
+
+/// Input schema identical to rmcp's `Parameters<T>` default, plus the controls
+/// cap. Used via `#[tool(input_schema = ...)]`.
+fn input_schema_arc<T: schemars::JsonSchema + std::any::Any>(
+) -> Arc<serde_json::Map<String, serde_json::Value>> {
+    let schema =
+        rmcp::handler::server::common::schema_for_input::<T>().expect("input schema serializes");
+    let mut value = serde_json::Value::Object((*schema).clone());
+    annotate_controls_cap(&mut value);
+    Arc::new(value.as_object().expect("schema is an object").clone())
+}
+
 fn ok_json<T: serde::Serialize>(value: T) -> CallToolResult {
     CallToolResult::structured(serde_json::to_value(value).expect("serializable output"))
 }
@@ -72,6 +116,9 @@ impl WebcamServer {
         output_schema = schema_arc::<ListCamerasOutput>()
     )]
     async fn list_cameras(&self, Parameters(_args): Parameters<ListCamerasArgs>) -> CallToolResult {
+        if self.registry.tcc_denied().await {
+            return tool_error(&Error::TccDenied);
+        }
         let summaries = self.registry.list().await;
         let mut cameras = Vec::with_capacity(summaries.len());
         for s in summaries {
@@ -130,7 +177,7 @@ impl WebcamServer {
         let format = args.format.clone();
         let result = self
             .registry
-            .capture(&summary.name, move |session, warm| {
+            .capture_settling_with_format(&summary.name, format.clone(), move |session, warm| {
                 let mut rebuilt = false;
                 if let Some(f) = &format {
                     if !session.format_satisfied(f)? {
@@ -168,6 +215,7 @@ impl WebcamServer {
     #[tool(
         name = "capture_photo",
         description = "Capture one still: optional format/control overrides, settle + exposure lock, inline JPEG plus full-resolution PNG and quality metadata.",
+        input_schema = input_schema_arc::<Parameters<CapturePhotoArgs>>(),
         output_schema = schema_arc::<CapturePhotoOutput>()
     )]
     async fn capture_photo(
@@ -201,9 +249,11 @@ impl WebcamServer {
 
         let outcome = match self
             .registry
-            .capture(&summary.name, move |session, warm| {
-                pipeline::run_capture(session, warm, &req, &settle)
-            })
+            .capture_settling_with_format(
+                &summary.name,
+                args.format.clone(),
+                move |session, warm| pipeline::run_capture(session, warm, &req, &settle),
+            )
             .await
         {
             Ok((o, _)) => o,
@@ -224,6 +274,8 @@ impl WebcamServer {
             self.registry.persist_controls(&summary.name, &values).await;
         }
 
+        // Stamp the capture time before encoding (which can take hundreds of ms).
+        let captured_at = chrono::Utc::now();
         // Encode outside the registry lock and off the reactor: a 4K JPEG/PNG
         // encode blocks for hundreds of milliseconds (plan §5).
         let frame = outcome.frame;
@@ -269,7 +321,7 @@ impl WebcamServer {
                 .map(|(id, code)| RejectedControl { id, code })
                 .collect(),
             inline_width,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: captured_at.to_rfc3339(),
             source: self.source.clone(),
         };
         let mut result = ok_json(out);
@@ -301,18 +353,30 @@ impl WebcamServer {
             Ok(v) => v,
             Err(e) => return tool_error(&e),
         };
+        // `settings` opens the session, so the pre-call status can be stale.
+        let status = self
+            .registry
+            .resolve(&args.camera)
+            .await
+            .map(|s| s.status)
+            .unwrap_or(summary.status);
         let profile_persisted = self.registry.profile_controls(&summary.name).await;
         let unsupported = profile_persisted
             .keys()
             .filter(|id| !controls.iter().any(|c| &c.id == *id))
             .map(|id| UnsupportedControl {
                 requested_id: id.clone(),
-                reason: "not exposed by this camera".into(),
+                reason: Error::NotSupportedByCamera {
+                    control: id.clone(),
+                    reason: "not exposed by this camera".into(),
+                }
+                .code()
+                .to_string(),
             })
             .collect();
         ok_json(GetCameraSettingsOutput {
             name: summary.name,
-            status: summary.status,
+            status,
             active_format,
             controls,
             unsupported,
@@ -323,6 +387,7 @@ impl WebcamServer {
     #[tool(
         name = "set_camera_settings",
         description = "Apply camera controls; rejected controls are reported honestly with stable error codes, applied values can be persisted to the profile.",
+        input_schema = input_schema_arc::<Parameters<SetCameraSettingsArgs>>(),
         output_schema = schema_arc::<SetCameraSettingsOutput>()
     )]
     async fn set_camera_settings(
@@ -556,5 +621,106 @@ mod tests {
         let structured = capture.structured_content.expect("structuredContent");
         assert_eq!(structured["warm"], true);
         assert!(structured["settle_ms_used"].as_u64().unwrap() < 500);
+    }
+
+    #[tokio::test]
+    async fn settings_read_does_not_make_the_next_capture_warm() {
+        let (server, _) = server("settings-cold").await;
+        // A settings read opens the stream but does not converge it.
+        let _ = server
+            .get_camera_settings(Parameters(GetCameraSettingsArgs {
+                camera: "s600".into(),
+            }))
+            .await;
+        let capture = server.capture_photo(Parameters(capture_args("s600"))).await;
+        let structured = capture.structured_content.expect("structuredContent");
+        assert_eq!(
+            structured["warm"], false,
+            "an unsettled session must not take the warm path"
+        );
+        assert!(structured["settle_ms_used"].as_u64().unwrap() >= 50);
+    }
+
+    #[tokio::test]
+    async fn settle_affecting_setting_invalidates_warmth() {
+        let (server, _) = server("settings-unsettle").await;
+        let open = server
+            .open_camera(Parameters(OpenCameraArgs {
+                camera: "s600".into(),
+                format: None,
+                settle_ms: Some(50),
+            }))
+            .await;
+        assert_eq!(open.structured_content.unwrap()["warm"], false);
+
+        let mut controls = BTreeMap::new();
+        controls.insert("focus_auto".to_string(), ControlValue::Bool(false));
+        let set = server
+            .set_camera_settings(Parameters(SetCameraSettingsArgs {
+                camera: "s600".into(),
+                controls,
+                persist: false,
+            }))
+            .await;
+        assert_eq!(set.is_error, Some(false));
+
+        let capture = server.capture_photo(Parameters(capture_args("s600"))).await;
+        let structured = capture.structured_content.expect("structuredContent");
+        assert_eq!(
+            structured["warm"], false,
+            "a focus change must force a re-settle"
+        );
+    }
+
+    #[tokio::test]
+    async fn resending_the_current_focus_value_stays_warm() {
+        let (server, _) = server("settings-same").await;
+        let open = server
+            .open_camera(Parameters(OpenCameraArgs {
+                camera: "s600".into(),
+                format: None,
+                settle_ms: Some(50),
+            }))
+            .await;
+        assert_eq!(open.structured_content.unwrap()["warm"], false);
+
+        let mut controls = BTreeMap::new();
+        controls.insert("focus_auto".to_string(), ControlValue::Bool(true)); // mock default
+        let set = server
+            .set_camera_settings(Parameters(SetCameraSettingsArgs {
+                camera: "s600".into(),
+                controls,
+                persist: false,
+            }))
+            .await;
+        assert_eq!(set.is_error, Some(false));
+
+        let capture = server.capture_photo(Parameters(capture_args("s600"))).await;
+        let structured = capture.structured_content.expect("structuredContent");
+        assert_eq!(
+            structured["warm"], true,
+            "an unchanged focus value must not invalidate the session"
+        );
+    }
+
+    #[test]
+    fn controls_cap_is_declared_in_input_schemas() {
+        let router = WebcamServer::tool_router();
+        let tools = router.list_all();
+        for name in ["capture_photo", "set_camera_settings"] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name}"));
+            let schema = serde_json::to_value(&tool.input_schema).unwrap();
+            let controls = schema
+                .pointer("/properties/controls")
+                .unwrap_or_else(|| panic!("{name} lacks a controls property: {schema}"));
+            assert_eq!(
+                controls.get("maxProperties").and_then(|v| v.as_u64()),
+                Some(crate::tools::schema::CONTROLS_MAX as u64),
+                "{name} does not declare the controls cap: {schema}"
+            );
+        }
     }
 }

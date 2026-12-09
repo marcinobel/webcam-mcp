@@ -425,7 +425,8 @@ impl Camera {
 
 impl Drop for Camera {
     fn drop(&mut self) {
-        self.stop_stream().unwrap();
+        // Patched by webcam-mcp: never abort on a best-effort stop.
+        let _ = self.stop_stream();
     }
 }
 

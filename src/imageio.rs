@@ -83,10 +83,19 @@ impl CaptureDir {
         let root = std::fs::canonicalize(&self.root)
             .map_err(|e| Error::Backend(format!("canonicalize {}: {e}", self.root.display())))?;
         let bytes = encode_png(frame)?;
-        let tmp = root.join(format!(".{stem}.png.tmp"));
-        let final_path = root.join(format!("{stem}.png"));
-        std::fs::write(&tmp, bytes)
+        // `create_new` refuses to follow a pre-existing symlink at the temp
+        // path; the pid suffix avoids collisions between concurrent writers.
+        let tmp = root.join(format!(".{stem}.{}.png.tmp", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| Error::Backend(format!("create {}: {e}", tmp.display())))?;
+        use std::io::Write;
+        file.write_all(&bytes)
             .map_err(|e| Error::Backend(format!("write {}: {e}", tmp.display())))?;
+        drop(file);
+        let final_path = root.join(format!("{stem}.png"));
         std::fs::rename(&tmp, &final_path)
             .map_err(|e| Error::Backend(format!("rename {}: {e}", final_path.display())))?;
         Ok(final_path)

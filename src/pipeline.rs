@@ -11,7 +11,8 @@
 //! Synchronous by design: called inside `tokio::task::spawn_blocking`.
 
 use crate::backend::{
-    ActiveFormat, CameraSession, ControlValue, Error, FormatRequest, Frame, Result,
+    is_settle_affecting, ActiveFormat, CameraSession, ControlValue, Error, FormatRequest, Frame,
+    Result,
 };
 use std::time::{Duration, Instant};
 
@@ -59,14 +60,6 @@ pub struct CaptureOutcome {
     pub warm: bool,
 }
 
-/// True when a control change invalidates the settled state (focus/exposure).
-fn is_settle_affecting(id: &str) -> bool {
-    id == "focus_auto"
-        || id == "exposure_auto"
-        || id.starts_with("focus")
-        || id.starts_with("exposure")
-}
-
 /// Convergence discard loop (plan §7 step 1). Returns actual elapsed ms.
 fn settle_discard(
     session: &mut dyn CameraSession,
@@ -107,9 +100,13 @@ fn settle_discard(
     Ok(start.elapsed().as_millis() as u64)
 }
 
-/// Grab with retries under a cooperative deadline (plan §7 step 4).
-fn grab_with_retries(session: &mut dyn CameraSession, cfg: &SettleConfig) -> Result<Frame> {
-    let deadline = Instant::now() + cfg.grab_budget;
+/// Grab with retries under one cooperative deadline for the whole capture
+/// (plan §7 step 4: the budget is what remains after settle, not per grab).
+fn grab_with_retries(
+    session: &mut dyn CameraSession,
+    cfg: &SettleConfig,
+    deadline: Instant,
+) -> Result<Frame> {
     let mut attempts: usize = 0;
     loop {
         match session.grab() {
@@ -126,6 +123,21 @@ fn grab_with_retries(session: &mut dyn CameraSession, cfg: &SettleConfig) -> Res
     }
 }
 
+/// True when the device currently reports exposure locked. `exposure_auto` is
+/// the tool-facing boolean (`false` = locked); `None` when the camera does not
+/// expose it or the read fails.
+fn exposure_locked_now(session: &mut dyn CameraSession) -> Option<bool> {
+    let controls = session.controls().ok()?;
+    let current = controls
+        .iter()
+        .find(|c| c.id == "exposure_auto")
+        .and_then(|c| c.current.as_ref())?;
+    match current {
+        ControlValue::Bool(auto) => Some(!*auto),
+        _ => None,
+    }
+}
+
 fn try_lock_exposure(session: &mut dyn CameraSession) -> Result<(bool, Option<String>)> {
     match session.set_control("exposure_auto", ControlValue::Bool(false)) {
         Ok(()) => Ok((true, None)),
@@ -138,8 +150,9 @@ fn try_lock_exposure(session: &mut dyn CameraSession) -> Result<(bool, Option<St
 
 /// Run a capture (plan §6 canonical order + §7 settle semantics).
 ///
-/// `session_warm` comes from the registry take-out protocol: a freshly opened
-/// session must converge even when the request changes nothing.
+/// `session_warm` comes from the registry take-out protocol and already means
+/// "open **and settled**": a freshly opened or invalidated session must
+/// converge even when the request changes nothing.
 pub fn run_capture(
     session: &mut dyn CameraSession,
     session_warm: bool,
@@ -156,41 +169,66 @@ pub fn run_capture(
     };
 
     // 2. Controls before settle so the convergence window covers them (plan §6).
+    // Only an actually-changed focus/exposure/zoom/WB value invalidates the
+    // settled state; resending the current value stays warm.
     let mut controls_applied = Vec::new();
     let mut controls_rejected = Vec::new();
     let mut controls_affect_settle = false;
+    let before = session.controls().unwrap_or_default();
     for (id, value) in &req.controls {
-        if is_settle_affecting(id) {
-            controls_affect_settle = true;
-        }
+        let changed = before
+            .iter()
+            .find(|c| &c.id == id)
+            .and_then(|c| c.current.clone())
+            != Some(value.clone());
         match session.set_control(id, value.clone()) {
-            Ok(()) => controls_applied.push(id.clone()),
+            Ok(()) => {
+                controls_applied.push(id.clone());
+                if changed && is_settle_affecting(id) {
+                    controls_affect_settle = true;
+                }
+            }
             Err(e) => controls_rejected.push((id.clone(), e.code().to_string())),
         }
     }
 
-    // 3. Warm determination (plan §7): an open session, unchanged format, and
-    // no focus/exposure-affecting control change.
+    // 3. Warm determination (plan §7): an open, settled session, unchanged
+    // format, and no effective focus/exposure-affecting control change.
     let warm = session_warm && !format_changed && !controls_affect_settle;
 
     let settle_ms_used: u64;
-    let mut exposure_locked = false;
+    let exposure_locked: bool;
     let mut exposure_lock_reason: Option<String> = None;
 
     let frame = if warm {
-        // Warm path: no convergence, no post-lock delay; best-effort lock.
+        let t0 = Instant::now();
+        // Warm path: no convergence. Best-effort lock — if the device is not
+        // locked yet, a new lock needs the post-lock delay.
         if req.lock_exposure {
-            (exposure_locked, exposure_lock_reason) = try_lock_exposure(session)?;
+            match exposure_locked_now(session) {
+                Some(true) => exposure_locked = true,
+                _ => {
+                    let (applied, reason) = try_lock_exposure(session)?;
+                    exposure_locked = applied;
+                    exposure_lock_reason = reason;
+                    if applied {
+                        std::thread::sleep(Duration::from_millis(cfg.lock_delay_ms));
+                    }
+                }
+            }
+        } else {
+            exposure_locked = exposure_locked_now(session).unwrap_or(false);
         }
+        let deadline = Instant::now() + cfg.grab_budget;
         // Freshness without PTS: flush the queued frame, wait one frame
         // interval plus a margin, flush again (frames queued during the wait),
         // then keep the next frame — at most one frame interval old.
-        grab_with_retries(session, cfg)?;
-        let t0 = Instant::now();
+        grab_with_retries(session, cfg, deadline)?;
         std::thread::sleep(Duration::from_millis(50));
+        grab_with_retries(session, cfg, deadline)?;
+        let frame = grab_with_retries(session, cfg, deadline)?;
         settle_ms_used = t0.elapsed().as_millis() as u64;
-        grab_with_retries(session, cfg)?;
-        grab_with_retries(session, cfg)?
+        frame
     } else {
         // Cold path: converge → lock → post-lock delay → fresh grab. The
         // post-lock sleep lets stale frames queue up, so flush once before
@@ -198,12 +236,20 @@ pub fn run_capture(
         let t0 = Instant::now();
         settle_discard(session, cfg.settle_ms, cfg.max_grab_retries)?;
         if req.lock_exposure {
-            (exposure_locked, exposure_lock_reason) = try_lock_exposure(session)?;
+            let (applied, reason) = try_lock_exposure(session)?;
+            exposure_locked = applied;
+            exposure_lock_reason = reason;
+            if applied {
+                std::thread::sleep(Duration::from_millis(cfg.lock_delay_ms));
+            }
+        } else {
+            exposure_locked = exposure_locked_now(session).unwrap_or(false);
         }
-        std::thread::sleep(Duration::from_millis(cfg.lock_delay_ms));
+        let deadline = Instant::now() + cfg.grab_budget;
+        grab_with_retries(session, cfg, deadline)?;
+        let frame = grab_with_retries(session, cfg, deadline)?;
         settle_ms_used = t0.elapsed().as_millis() as u64;
-        grab_with_retries(session, cfg)?;
-        grab_with_retries(session, cfg)?
+        frame
     };
 
     let actual_format = session.active_format()?;
@@ -285,6 +331,10 @@ mod tests {
     #[test]
     fn warm_path_skips_settle_even_with_defaults() {
         let mut s = MockSession::new_small();
+        // Already locked from the cold capture that made this session warm;
+        // a warm capture must not re-lock or sleep.
+        s.set_control("exposure_auto", ControlValue::Bool(false))
+            .unwrap();
         let cfg = SettleConfig::default(); // settle_ms = 4500!
         let req = CaptureRequest {
             controls: vec![("brightness".into(), ControlValue::Int(60))],

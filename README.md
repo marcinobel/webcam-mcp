@@ -114,19 +114,23 @@ webcam-mcp --config-dir /tmp/wmcp cameras    # isolated profiles/captures
 
 - **Cold vs warm**: a cold capture converges for `settle_ms` (default 4500 ms), locks
   exposure, waits `lock_delay_ms` (1000 ms), then grabs — expect 5–7 s end-to-end.
-  Warm captures (session open, format unchanged) skip convergence: `settle_ms_used` is
-  50 ms and the grab adds one frame interval. Pre-warm with `open_camera`.
+  Warm captures (open **and settled**, format unchanged, no effective focus/exposure/
+  zoom/WB change) skip convergence: `settle_ms_used` covers only the frame flush
+  (~50 ms plus one to three frame intervals). Pre-warm with `open_camera`. A settings
+  read opens the stream but does not converge it, so the next capture is cold; changing
+  a settle-affecting control also invalidates warmth, while resending its current value
+  does not.
 - **macOS controls are reported by what the device really exposes**: mode controls map
   to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = continuous,
-  `false` = locked), and the S600-class UVC controls are `iso`, `exposure_duration`,
+  `false` = locked), and the S600-class UVC controls are `iso`,
   `focus_manual` (where the camera supports custom lens positions), `zoom_digital`,
   `exposure_target_bias`, `lens_aperture` (read-only). Setting a control the backend cannot
   write returns `not_exposed_by_backend`; an unsupported control returns
   `not_supported_by_camera`. There is no silent emulation.
-- **Frame rate**: nokhwa re-applies the active format when the stream opens and promotes
-  the rate to the format's maximum (an S600 asked for 1920x1080@30 runs at 60). The
-  reported `fps` is read from `activeVideoMinFrameDuration`, so it reflects what the
-  device is actually doing.
+- **Format**: the session preset overrides `activeFormat` at commit, so the vendored
+  backend applies the requested format *after* the stream starts — a requested
+  640x480 or 1280x720 sticks. The reported `fps` is read from
+  `activeVideoMinFrameDuration`, so it reflects what the device is actually doing.
 - **macOS permission**: the Camera prompt is attributed to the responsible process (the
   client app or terminal that launched the server). Denial surfaces as a structured
   `tcc_denied` tool error and the server stays alive. Reset with `tccutil reset Camera`.

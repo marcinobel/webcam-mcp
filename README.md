@@ -1,23 +1,33 @@
 # webcam-mcp
 
 Swift / AVFoundation control + capture layer for UVC webcams on macOS,
-plus a Rust MCP server (`src/`) that wraps the same proven recipe for agents.
-Tested device: **EMEET SmartCam S600** (USB, 4K@30). Built 2026-12-09.
+plus a Rust MCP server (`src/`) that ports the same proven recipe for agents.
+Tested devices: **two EMEET SmartCam S600** (USB, 4K@30) and the **MacBook Pro
+built-in camera**. Built 2026-12-09.
 
 → Rust MCP server: see [Rust MCP server](#rust-mcp-server) at the bottom.
+
+## Status
+
+P1 is built and tested: full suite green, three-camera 1080p captures, warm switching,
+settings round-trip, and the MCP stdio handshake. Open: physical unplug / real TCC denial,
+a 4K capture + settle measurement, and the 1080p/1440p-vs-4K sharpness comparison (needs a
+non-person target and user direction). Known limitation: after a long idle, a warm (or
+post-lock cold) capture can return the second queued frame — see plan §13. Design of record:
+`docs/implementation-plan-webcam-mcp-rust.md`; the research and handoff docs are historical.
 
 ## Files
 
 | File | Purpose |
 |---|---|
 | `probe.swift` | Enumerates cameras and prints the UVC control surface macOS exposes via AVFoundation (focus/exposure/WB modes, supported formats + FourCC). |
-| `capture.swift` | The working capture recipe (see below). `swift -target arm64-apple-macosx14.0 capture.swift <out.png>` |
+| `capture.swift` | The working capture recipe (see below). `swift -target arm64-apple-macosx14.0 capture.swift /tmp/wall-4k-avf.png`; it picks the first device whose name contains "emeet", so use the Rust CLI for multi-camera work. |
 | `diagnostics/minimal.swift` | Frame-flow smoke test: plain session, counts buffers, prints pixel dimensions. |
 | `diagnostics/bisect.swift` | Isolates pre-session device config: `controls` / `format` / `both` / `post` modes. |
 | `diagnostics/sharp-v1.swift`, `sharp-v2.swift` | Superseded drafts (configure-after-start; delegate not retained). Kept for the pitfall notes. |
-| `samples/emmeet-4k-controlled.png` | Controlled 4K capture: AF+AE converged, exposure locked, true 3840x2160 frame. |
-| `samples/emmeet-4k-controlled-view-1280.png` | 1280px overview render of the same frame. |
-| `samples/emmeet-4k-controlled-crop-1to1.png` | 1200x900 center crop at 1:1 — shows the 4K mode is soft (see Findings). |
+| `samples/emmeet-4k-controlled.png` | Controlled 4K capture: AF+AE converged, exposure locked, true 3840x2160 frame. **Contains the user — do not attach or share.** |
+| `samples/emmeet-4k-controlled-view-1280.png` | 1280px overview render of the same frame. **Contains the user — do not attach or share.** |
+| `samples/emmeet-4k-controlled-crop-1to1.png` | 1200x900 center crop at 1:1 — shows the 4K mode is soft (see Findings). **Contains the user — do not attach or share.** |
 
 ## Capture recipe (`capture.swift`)
 
@@ -28,8 +38,8 @@ Tested device: **EMEET SmartCam S600** (USB, 4K@30). Built 2026-12-09.
 
 ## Findings (S600 on macOS, Xcode 27 SDK)
 
-- **Control surface AVFoundation exposes:** focus = `continuousAutoFocus` only (no focus point-of-interest); exposure = `continuousAutoExposure` + `locked`. White balance, ISO, zoom, torch are **not** controllable in AVFoundation on native macOS (API-marked unavailable); ffmpeg's `avfoundation` exposes none of them either.
-- **Formats:** 4K exists only as 3840x2160 @ 30 fps, YUV 4:2:0 (`420v`). 1080p goes to 60 fps.
+- **Control surface (Swift SDK):** focus = `continuousAutoFocus` only (no focus point-of-interest); exposure = `continuousAutoExposure` + `locked`. The SDK marks white balance, ISO, zoom and torch unavailable on native macOS, and ffmpeg's `avfoundation` exposes none of them. The Rust layer bypasses the availability annotations with runtime `objc` selectors; the writable/read-only split is in Behavior notes. Torch is not exposed by the S600.
+- **Formats:** 4K exists only at 30 fps; 1080p goes to 60 fps. The Swift probe reported YUV 4:2:0 (`420v`) for 4K; the Rust/nokhwa layer reports the bindings' label, which maps `420v`/`420f` to `YUYV`, so the label cannot distinguish 4:2:0 from 4:2:2.
 - **The session resets `activeFormat` at commit**, so 4K must be set *after* `startRunning()` (mid-stream switch works and frames continue at the new size).
 - **Sharpness:** even with converged AF and locked exposure, the 4K frame is soft at 1:1 (smeared skin, no fabric weave). Suspicion: the camera's 4K readout is upscaled or heavily noise-reduced in this light — not a focus/exposure state problem. Open question: capture native 1080p/1440p of the same static textured target and compare 1:1 detail to confirm. Needs a camera pointed at a non-person target.
 
@@ -39,13 +49,13 @@ Tested device: **EMEET SmartCam S600** (USB, 4K@30). Built 2026-12-09.
 - `setActiveFormat:` throws without `lockForConfiguration:`.
 - Setting focus/exposure **from inside the delegate callback** stalls the stream; do device config on the main queue.
 - Interpreted Swift scripts (`swift file.swift`) exit when top-level code ends — finish with `RunLoop.main.run()`.
-- Many AVFoundation APIs are iOS-only even on macOS: `exposureTargetBias`, `exposureDuration`, `iso`, `minISO/maxISO`, `lensPosition`, zoom, `AVCaptureSessionPresetInputPriority`, `AVCaptureSessionInterruptionReasonKey`. Use `swift -target arm64-apple-macosx14.0` to unlock the macOS 14+ subset.
+- Many AVFoundation APIs are iOS-only **from the Swift SDK** even on macOS: `exposureTargetBias`, `exposureDuration`, `iso`, `minISO/maxISO`, `lensPosition`, zoom, `AVCaptureSessionPresetInputPriority`, `AVCaptureSessionInterruptionReasonKey`. Use `swift -target arm64-apple-macosx14.0` to unlock the macOS 14+ subset; the Rust layer bypasses these annotations with runtime `objc` selectors.
 
-## MCP status
+## MCP decision
 
 No third-party MCP installed (decision 2026-12-09: kmizu/mcp-web-cam and alternatives
 rejected — ffmpeg-bound control surface, no true macOS UVC access). Instead, this repo
-now ships its own Rust MCP server wrapping `capture.swift`'s device logic — see below.
+now ships its own Rust MCP server porting `capture.swift`'s device logic — see below.
 
 ## Rust MCP server
 
@@ -104,29 +114,49 @@ text block; `capture_photo` additionally returns the inline image.
 ```bash
 webcam-mcp                                   # stdio MCP server (same as `webcam-mcp serve`)
 webcam-mcp cameras                           # identity, formats, controls
-webcam-mcp capture s600 --format 1920x1080 --out /tmp/s600.png
-webcam-mcp controls s600
-webcam-mcp set s600 focus_auto=1
+webcam-mcp capture emeet-smartcam-s600 --format 1920x1080 --out /tmp/s600.png
+webcam-mcp controls emeet-smartcam-s600
+webcam-mcp set emeet-smartcam-s600 focus_auto=1
 webcam-mcp --config-dir /tmp/wmcp cameras    # isolated profiles/captures
 ```
+
+With two S600s attached, the substring `s600` is ambiguous: the CLI rejects it and
+lists the candidate registry names. Use the full name printed by `webcam-mcp cameras`.
+
+### Tests
+
+```bash
+cargo test                                   # unit + CLI (hardware tests are #[ignore])
+cargo test --test backend_hardware -- --ignored --nocapture --test-threads=1
+cargo test --test mcp_stdio -- --ignored --nocapture --test-threads=1
+```
+
+The hardware suites share the physical cameras, so run them serially.
 
 ### Behavior notes
 
 - **Cold vs warm**: a cold capture converges for `settle_ms` (default 4500 ms), locks
   exposure, waits `lock_delay_ms` (1000 ms), then grabs — expect 5–7 s end-to-end.
   Warm captures (open **and settled**, format unchanged, no effective focus/exposure/
-  zoom/WB change) skip convergence: `settle_ms_used` covers only a raw queue flush plus
-  one converted grab (typically ~75 ms at 1080p). Pre-warm with `open_camera`. A settings
-  read opens the stream but does not converge it, so the next capture is cold; changing
-  a settle-affecting control also invalidates warmth, while resending its current value
-  does not.
+  zoom/WB change) skip convergence: `settle_ms_used` covers a one-frame raw discard plus
+  one converted grab (typically ~75 ms at 1080p). That figure assumes exposure is already
+  locked; the first capture after `open_camera` can add `lock_delay_ms` (1 s) because
+  pre-warm does not lock. Pre-warm with `open_camera`. A settings read on a **closed**
+  camera opens the stream without converging it, so that session's next capture is cold;
+  a settings read on an already-settled session keeps it warm. Changing a settle-affecting
+  control invalidates warmth; resending its current value does not. Known limitation:
+  `flush` discards only one queued frame, so after a long idle a warm (or post-lock cold)
+  capture can return the second queued, stale frame — see plan §13; prefer `open_camera`
+  immediately before the shot after long idles until the queue-drain fix lands.
 - **macOS controls are reported by what the device really exposes**: mode controls map
-  to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = continuous,
-  `false` = locked), and the S600-class UVC controls are `iso`,
-  `focus_manual` (where the camera supports custom lens positions), `zoom_digital`,
-  `exposure_target_bias`, `lens_aperture` (read-only). Setting a control the backend cannot
-  write returns `not_exposed_by_backend`; an unsupported control returns
-  `not_supported_by_camera`. There is no silent emulation.
+  to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = not locked —
+  continuous preferred, auto fallback; `false` = locked). Writable on the S600 class:
+  those three plus `focus_manual` (where the camera supports custom lens positions),
+  `zoom_digital`, and `exposure_target_bias`. Read-only: `iso`, `lens_aperture`,
+  `exposure_face_driven`, `low_light_comp`, `distortion_correction`. Setting a control
+  the backend cannot write (including an unknown or read-only id) returns
+  `not_exposed_by_backend`; a control the camera reports but whose requested mode/lens
+  position it cannot do returns `not_supported_by_camera`. There is no silent emulation.
 - **Format**: the session preset overrides `activeFormat` at commit, so the vendored
   backend applies the requested format *after* the stream starts — a requested
   640x480 or 1280x720 sticks. The reported `fps` is read from

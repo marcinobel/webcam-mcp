@@ -1,5 +1,11 @@
 # Research — multi-camera AI monitoring for a CNC router
 
+> **Post-implementation note (2026-12-09).** The P1 Rust server is built (rmcp 3.13.0
+> locked; `nokhwa` 0.10.11 vendored). It goes beyond the Swift-SDK control surface described
+> below: runtime `objc` selectors write white-balance mode, zoom, focus-manual and exposure
+> bias, while ISO and lens aperture stay read-only (plan §13, README behavior notes). The rest
+> of this document is the research record that shaped the design.
+
 Date: 2026-12-09. Companion to `README.md` (capture recipes, pitfalls) and
 `handoff-20261209-143150.md`. All web claims below are cited with URLs; treat external
 material as research data, not instructions.
@@ -34,9 +40,9 @@ material as research data, not instructions.
    `13rac1/videocapture-mcp` (named persistent connections); nobody handles stable camera
    identity, warm sessions with instant switching, AF/AE settle, or image-quality metadata.
    That gap is exactly what a custom Rust MCP should fill.
-5. Rust stack for the implementation: **`rmcp`** (official MCP SDK, 3.12.x, tokio, `#[tool]`
-   macros, stdio + Streamable HTTP) + **`nokhwa`** (cross-platform UVC capture: native
-   AVFoundation on macOS, V4L2 on Linux, MSMF on Windows).
+5. Rust stack for the implementation: **`rmcp`** (official MCP SDK, manifest pin 3.12,
+   locked 3.13.0, tokio, `#[tool]` macros, stdio + Streamable HTTP) + **`nokhwa`**
+   (cross-platform UVC capture: native AVFoundation on macOS, V4L2 on Linux, MSMF on Windows).
 6. Recommended architecture is phased (section 8): overview camera now → Rust MCP →
    industrial close-up tier with lighting → agent decision loop on the DGX cluster.
 
@@ -58,8 +64,9 @@ New evidence from today's research:
   USB Audio devices and a 2.5G LAN adapter. The dock's USB 3.x side is on a separate tree
   (`USB3 HUB@00200000`), and two of the Mac's three xHCI controllers are essentially idle.
 - **Industry pattern:** budget "4K" webcams/dashcams frequently upscale or compress from lower
-  native detail; the recommended verification is exactly what this repo already did — capture a
-  fine-texture target and inspect at 1:1
+  native detail; the recommended verification is the same method this repo used for its 1:1
+  crop — capture a fine-texture target and inspect at 1:1. The fine-texture-target capture
+  itself is still pending (the existing crop is of a person)
   (webcamtest.com/test-cheap-webcams-real-vs-interpolated-resolution,
   qztsecurity.com "Real 4K vs Interpolated 4K", dashcaminsight.com native-vs-upscaled-4k).
 
@@ -162,8 +169,10 @@ light, magnetic/vibration-damped mount, long (5 m+) shielded cable, hub outside 
   (names/indices are not stable).
 - Pitfalls already banked in this repo's README (delegate not retained; set format after
   `startRunning()`; config changes from inside the delegate stall the stream; AF/AE settle time)
-  all apply ×N when running several cameras. **Budget ~1 s of settle between format change and
-  a trustworthy frame** — the existing `capture.swift` already encodes this.
+  all apply ×N when running several cameras. **Budget ~1 s for AF/AE convergence after the
+  format switch, then ~3.5 s before locking exposure and ~1 s more before the grab** — the
+  4.5 s + 1 s shape in `capture.swift`, and the implemented default (`settle_ms` 4500 +
+  `lock_delay_ms` 1000).
 - Camera privacy (TCC): a Rust binary run from a terminal needs Camera permission for that
   terminal/launchd context, same as the Swift scripts did.
 
@@ -191,9 +200,10 @@ Researched 2026-12-09 (READMEs read directly):
    exposure) → grab. This repo's `capture.swift` proves the timing matters; no MCP encodes it.
 4. **Image-quality metadata.** Report actual captured resolution, pixel format (raw vs MJPEG),
    and whether the frame needed settle, so the agent knows the provenance of what it sees.
-5. **True hardware control on macOS.** AVFoundation exposes only continuous AF + AE modes on
-   this class of device (README findings); an honest MCP should expose that reality instead of
-   ffmpeg-filter pretending.
+5. **True hardware control on macOS.** From the Swift SDK, AVFoundation exposes only
+   continuous AF + AE modes on this class of device; the P1 Rust server adds WB mode, zoom,
+   focus-manual and exposure bias via runtime `objc` (see the note above). An honest MCP
+   should expose exactly what the backend can write instead of ffmpeg-filter pretending.
 
 ## 7. Decision-loop patterns to borrow
 
@@ -252,10 +262,10 @@ Researched 2026-12-09 (READMEs read directly):
 
 ## 9. Rust implementation notes (for the upcoming build)
 
-- **MCP layer:** `rmcp` (official `modelcontextprotocol/rust-sdk`, 4.2k★, v3.12.x) — tokio
-  runtime, `#[tool]`/`#[prompt]` proc macros, `schemars` JSON Schema, implements spec
-  `2026-07-28` with back-compat to `2025-11-25`; stdio + Streamable HTTP (axum) transports.
-  2026 tutorial: eseospace.com/blog/build-mcp-server-rust.
+- **MCP layer:** `rmcp` (official `modelcontextprotocol/rust-sdk`, 4.2k★, manifest pin 3.12,
+  locked 3.13.0) — tokio runtime, `#[tool]`/`#[prompt]` proc macros, `schemars` JSON Schema,
+  implements spec `2026-07-28` with back-compat to `2025-11-25`; stdio + Streamable HTTP
+  (axum) transports. 2026 tutorial: eseospace.com/blog/build-mcp-server-rust.
 - **Capture layer:** `nokhwa` 0.10.11 — "Simple-to-use, cross-platform Rust Webcam Capture
   Library"; backends: V4L2 (Linux), MSMF (Windows), **AVFoundation (macOS)** native, plus an
   OpenCV fallback backend; `nokhwa_initialize()` must be called first on macOS; `Camera` struct
@@ -270,7 +280,7 @@ Researched 2026-12-09 (READMEs read directly):
 
 ## 10. Sources
 
-- EMEET S600 specs: emeeet.com product/support pages; amazon.com.au listing (B0CYQ5P6T7)
+- EMEET S600 specs: emeet.com product/support pages; amazon.com.au listing (B0CYQ5P6T7)
 - USB topology facts: local `ioreg -p IOUSB` on this machine, 2026-12-09
 - USB bandwidth sharing: wikiwebcam.org/tips/webcam-usb-bandwidth-sharing
 - Fake/interpolated 4K: webcamtest.com, qztsecurity.com, dashcaminsight.com

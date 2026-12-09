@@ -1,7 +1,13 @@
 # Implementation plan — `webcam-mcp` in Rust
 
 Date: 2026-12-09. Builds on `research-multicam-cnc-20261209.md` (landscape, gaps, hardware)
-and `README.md` (proven macOS capture behavior + pitfalls). Status: plan — not yet implemented.
+and `README.md` (proven macOS capture behavior + pitfalls). Status: **P1 implemented
+2026-12-09** (commits `b8bee00`, `157aac5`, `8962884`); the acceptance run covered the full
+test suite, three-camera 1080p captures, warm switching, settings round-trip, and the MCP stdio
+handshake. Still unexercised: physical unplug / real TCC denial, a 4K capture + settle
+measurement, the 1080p/1440p-vs-4K sharpness comparison (needs a non-person target and user
+direction), and `qwen mcp add` registration (owner). This document remains the design of
+record; §13 lists the deviations, upstream bugs, and the one known warm-path limitation.
 Rev 2, same day: folded in a four-lens review (solution design, contract, async/performance,
 security) – see §12 for the decisions that changed.
 
@@ -29,14 +35,14 @@ security) – see §12 for the decisions that changed.
 
 | Fact | Source | Consequence |
 |---|---|---|
-| `nokhwa` 0.10.11: `CameraIndex::{Index, UniqueString}`, format enumeration + `set_camera_requset`/`set_resolution`/`set_frame_rate`/`set_frame_format`, `KnownCameraControl` API (`supported_camera_controls`, `camera_controls_string`, `set_camera_control`) | docs.rs/nokhwa | One crate covers capture + formats + controls on all 3 OSes |
+| `nokhwa` 0.10.11: `CameraIndex::{Index, String}` (the string variant carries the unique ID), format enumeration + `set_camera_requset`/`set_resolution`/`set_frame_rate`/`set_frame_format`, `KnownCameraControl` API (`supported_camera_controls`, `camera_controls_string`, `set_camera_control`) | docs.rs/nokhwa | One crate covers capture + formats + controls on all 3 OSes |
 | `nokhwa_initialize()` is required on macOS before enumeration/capture | docs.rs/nokhwa + research doc §9 | Startup path calls it first (§3); §10 step 1 exercises it |
-| nokhwa's macOS backend ships as the separate `nokhwa-bindings-macos` crate (0.10.x layout) and **implements controls** (`camera_control(s)`, `set_camera_control` with device `lock()`/`unlock()`); format re-applied at `open_stream()`; the public `Camera` API exposes `camera_format()` + `refresh_camera_format()` (no `active_format()`) | docs.rs/nokhwa 0.10.11 + nokhwa-bindings-macos | macOS needs no custom FFI for v1; the drain/refresh-per-frame behavior lives in the bindings crate – verify in a P1 spike, never load-bearing in §7 |
+| nokhwa's macOS backend ships as the separate `nokhwa-bindings-macos` crate (0.10.x layout) and **implements controls** (`camera_control(s)`, `set_camera_control` with device `lock()`/`unlock()`); format re-applied at `open_stream()`; the public `Camera` API exposes `camera_format()` + `refresh_camera_format()` (no `active_format()`) | docs.rs/nokhwa 0.10.11 + nokhwa-bindings-macos | macOS reads need no custom FFI; the bindings' write path is broken, so writes use local objc (§13). The drain/refresh-per-frame behavior lives in the bindings crate – verify in a P1 spike, never load-bearing in §7 |
 | nokhwa has **no settle/warm-up logic**; `frame()` staleness behavior is unverified in the public API | docs.rs/nokhwa | Our own settle pipeline (ported from `capture.swift`) is required – differentiator vs every existing MCP |
 | `Camera` is `!Send` **and** `!Sync` by default; `Send` exists only behind the `camera-sync-impl` feature | docs.rs/nokhwa 0.10.11 | The async execution model must be explicit (§5): enable `camera-sync-impl` (or confine to an owner thread) and never block tokio workers |
-| `CameraInfo` identity = human name + index; UniqueString population is backend-dependent | docs.rs + nokhwa-bindings-macos | Identity resolution must probe and degrade gracefully (§5); day-1 P1 probe task |
-| macOS AVFoundation on S600 class devices exposes only continuous-AF + AE/locked exposure + formats; 4K = 30fps YUV420 only; AF/AE needs ~1 s after format switch; exposure lock ~3.5 s later gives a stable still | this repo's `probe.swift`/`capture.swift`/README | Settle defaults + capability honesty (§6, §7) |
-| `rmcp` 3.12.x: official MCP SDK, tokio, `#[tool]` macros + schemars, spec 2026-07-28 (back-compat 2025-11-25). Transports are **separate features**: `transport-io` (stdio) and `transport-streamable-http-server` – neither is pulled by `server` or defaults | crates.io feature metadata (rmcp 3.12.1, fetched 2026-12-09) | The dependency pin must name `transport-io` explicitly (§3); server layer is otherwise a solved problem |
+| `CameraInfo` identity = human name + index; unique-ID population is backend-dependent | docs.rs + nokhwa-bindings-macos | Identity resolution must probe and degrade gracefully (§5); day-1 P1 probe task |
+| macOS AVFoundation on S600 class devices exposes only continuous-AF + AE/locked exposure through the Swift SDK; runtime `objc` selectors additionally write WB mode, zoom, focus-manual and exposure bias (§13). 4K = 30 fps; AF/AE needs ~1 s after format switch; exposure lock ~3.5 s later gives a stable still | this repo's `probe.swift`/`capture.swift`/README | Settle defaults + capability honesty (§6, §7) |
+| `rmcp` 3.13.0 (manifest pin `3.12`, locked 3.13.0): official MCP SDK, tokio, `#[tool]` macros + schemars, spec 2026-07-28 (back-compat 2025-11-25). Transports are **separate features**: `transport-io` (stdio) and `transport-streamable-http-server` – neither is pulled by `server` or defaults | `Cargo.lock` (rmcp 3.13.0) | The dependency pin must name `transport-io` explicitly (§3); server layer is otherwise a solved problem |
 | Existing MCPs (kmizu, 13rac1, pavel-kirienko, …) lack identity stability, warm sessions, settle, quality metadata, honest macOS control | research doc §6 | The gap this server fills |
 
 ## 3. Crate layout
@@ -48,24 +54,23 @@ webcam-mcp/
 ├── Cargo.toml              # bin+lib crate `webcam-mcp`
 ├── Cargo.lock              # committed – binary crate, deterministic builds
 ├── src/
-│   ├── main.rs             # clap CLI: `serve` (default, stdio MCP), `cameras`, `capture`, `controls`
-│   ├── server.rs           # rmcp #[tool_router]/#[tool_handler] + ServerHandler wiring, tool
-│   │                       # registration, error→MCP error mapping
+│   ├── main.rs             # clap CLI: `serve` (default, stdio MCP), `cameras`, `capture`, `controls`, `set`
+│   ├── server.rs           # rmcp #[tool_router]/#[tool_handler]; all six tools, outputSchema wiring
 │   ├── tools/
-│   │   ├── cameras.rs      # list_cameras, open_camera, close_camera
-│   │   ├── capture.rs      # capture_photo
-│   │   └── settings.rs     # get_camera_settings, set_camera_settings
-│   ├── registry.rs         # named camera registry, identity resolution, warm-session cache
+│   │   ├── mod.rs
+│   │   └── schema.rs       # input/output contract types, bounds + validation
+│   ├── registry.rs         # named registry, identity resolution, settled warm-session cache
 │   ├── backend/
-│   │   ├── mod.rs          # CameraBackend/CameraSession traits, descriptor + capability types,
-│   │   │                   # ControlValue, the single Error enum
-│   │   └── nokhwa.rs       # nokhwa implementation (all platforms)
-│   ├── pipeline.rs         # settle/convergence, exposure lock, fresh-frame grab, retries
-│   ├── imageio.rs          # full-res encode, inline downscale, metadata block
+│   │   ├── mod.rs          # traits, descriptor/capability types, ControlValue, single Error enum
+│   │   ├── mock.rs         # trait-object fake camera (compiled into the lib for tests)
+│   │   └── nokhwa.rs       # nokhwa + AVFoundation implementation (local `mod avf` writes)
+│   ├── pipeline.rs         # settle/convergence, exposure lock, raw flush, fresh-frame grab
+│   ├── imageio.rs          # full-res PNG, inline JPEG downscale, confined capture dir
 │   └── profiles.rs         # persisted per-camera settings (JSON), re-applied on open
 ├── tests/
-│   ├── mock_backend.rs     # trait-object fake camera for unit/integration tests
-│   └── tools_test.rs
+│   ├── avf_probe.rs        # AVFoundation format/rate probes (ignored)
+│   ├── backend_hardware.rs # real-camera enumeration/format/grab (ignored)
+│   └── mcp_stdio.rs        # end-to-end stdio JSON-RPC: handshake, warm switching, RSS (ignored)
 └── (existing: capture.swift, probe.swift, diagnostics/, samples/, docs/, README.md)
 ```
 
@@ -79,8 +84,8 @@ in the P1 spike; owner-thread confinement is the fallback if the feature proves 
 `tracing-subscriber` (to stderr — **never stdout**: stdout is the MCP stdio channel),
 `directories` (config dir).
 
-Startup calls `nokhwa_initialize()` before any enumeration (plus `nokhwa_check()` behind a
-diagnostic flag); skipping it fails macOS capture at runtime.
+Startup calls `nokhwa_check()` first and requests permission via `nokhwa_initialize()` only
+when unauthorized; skipping initialization fails macOS capture at runtime.
 
 ## 4. Backend abstraction
 
@@ -89,59 +94,63 @@ All methods are synchronous by design – tool handlers run them inside `spawn_b
 
 ```rust
 trait CameraBackend: Send + Sync {
-    fn id(&self) -> BackendId;                                  // "nokhwa-avf", "nokhwa-v4l2", …
+    fn id(&self) -> &'static str;                               // "nokhwa-avf", "nokhwa-v4l2", …
     fn list(&self) -> Result<Vec<CameraDescriptor>>;            // raw enumeration
     fn capabilities(&self, d: &CameraDescriptor) -> Result<Capabilities>;
-    fn open(&self, d: &CameraDescriptor, fmt: Option<FormatRequest>)
+    fn open(&self, d: &CameraDescriptor, fmt: Option<&FormatRequest>)
         -> Result<Box<dyn CameraSession + Send>>;
 }
 
 trait CameraSession: Send {                                     // !Sync enforced by ownership
-    fn active_format(&self) -> ActiveFormat;                    // actual w×h, fps, fourcc
-    fn controls(&self) -> Result<Vec<ControlState>>;            // id, name, value, range, auto?, supported?
-    fn set_control(&mut self, c: ControlId, v: ControlValue) -> Result<()>;
+    fn active_format(&mut self) -> Result<ActiveFormat>;        // actual w×h, fps, fourcc
+    fn controls(&self) -> Result<Vec<ControlDescriptor>>;       // id, label, type, range, current
+    fn set_control(&mut self, id: &str, value: ControlValue) -> Result<()>;
     fn set_format(&mut self, f: &FormatRequest) -> Result<ActiveFormat>;
-    fn grab(&mut self) -> Result<Frame>;                         // RGB buffer + actual format +
-                                                                 // optional timestamp
-    fn close(self: Box<Self>) -> Result<()>;
+    fn format_satisfied(&mut self, f: &FormatRequest) -> Result<bool>; // default: compare active
+    fn grab(&mut self) -> Result<Frame>;                        // RGB buffer + actual format
+    fn flush(&mut self) -> Result<()>;                          // discard queued frames, no convert
+    fn close(&mut self) -> Result<()>;
 }
 ```
 
-- `CameraDescriptor`: backend id, index, `unique_string: Option<String>`, human name,
-  capabilities summary (max res, control names).
-- `Capabilities` / `ControlState`: per-control `{id, label, min, max, step, default,
-  auto_supported, manual_supported, current}` — straight from `CameraControl`.
+- `CameraDescriptor`: backend id, index, `unique_string: Option<String>`, human name.
+- `Capabilities` / `ControlDescriptor`: per-control `{id, label, value_type,
+  range: {min, max, step}, default, auto_supported, manual_supported, current}` — straight
+  from `CameraControl`.
 - `ControlValue`: `enum { Bool(bool), Int(i64), Float(f64), Str(String) }` — schemars emits
   the tool input schema from it and the CLI parses `key=value` against the same type; it also
   determines which rejection codes can fire (`out_of_range` is meaningful only for numerics).
-- `Frame.timestamp`: nokhwa's `Buffer` documents no PTS/timestamp field, so freshness is
-  elapsed-time + frame-count based by default and upgrades to a real timestamp only where a
-  backend provides one (P1 spike decides; P2 acceptance says "where available").
+- `Frame.timestamp`: nokhwa's `Buffer` exposes a media timestamp (`Duration` since stream
+  start), not a wall-clock instant; `Frame.timestamp` therefore stays `None` on macOS and
+  freshness uses `captured_at` (elapsed time + frame count).
 - **One error enum** in `backend/mod.rs`, mapped to MCP errors in `server.rs`:
   `not_found` (unknown camera reference), `not_supported_by_camera`, `not_exposed_by_backend`,
   `out_of_range`, `invalid_param`, `device_offline`, `device_busy`, `grab_timeout`,
-  `tcc_denied`. Every tool's rejections and failures use this single vocabulary (§6).
+  `tcc_denied`, `backend_error`. Every tool's rejections and failures use this single
+  vocabulary (§6).
 - The nokhwa backend maps `KnownCameraControl` ⇄ tool-facing snake_case names
   (`brightness`, `contrast`, `saturation`, `sharpness`, `gain`, `exposure_auto`,
-  `exposure_manual`, `whitebalance_auto`, `focus_auto`, `focus_manual`, `zoom_digital`, …).
+  `whitebalance_auto`, `focus_auto`, `focus_manual`, `zoom_digital`, …); exposure is the
+  boolean `exposure_auto` (`false` = locked), not a separate `exposure_manual` id.
 - A compile-time `assert_send::<NokhwaSession>()` in `backend/nokhwa.rs` pins the `Send`
   guarantee the registry relies on.
-- **Future `avf.rs` backend** (objc2 AVFoundation, a port of `capture.swift`) only if probing
-  shows nokhwa's macOS bindings miss controls we need (e.g. `AVCaptureDevice.focusMode` /
-  `exposureMode` semantics beyond UVC PU). Kept as a documented escape hatch, not v1.
+- **Local `mod avf`** (objc `msg_send`) implements the writes P1 needs; a fuller objc2
+  AVFoundation backend remains the escape hatch if more controls are required.
 
 ## 5. Identity, registry, and the execution model
 
 Resolution order for a camera reference given by the agent/CLI:
-1. **Registry name** (`"s600"`, `"built-in"`) — persisted mapping in
+1. **Registry name** (`"emeet-smartcam-s600"`, `"macbook-pro-camera"`) — persisted mapping in
    `<config>/webcam-mcp/profiles.json` (name → backend + unique id + known formats/controls).
-2. **Unique string / backend id** if the backend provides one (`CameraIndex::UniqueString`;
-   probed at startup — availability is backend-dependent, never assumed).
-3. **Human-name substring match** (case-insensitive, e.g. "emeet") — unambiguous only.
-4. **Index** — last resort, flagged as unstable in the response.
+2. **Unique string** if the backend provides one (`CameraIndex::String` carries the unique
+   ID; probed at startup — availability is backend-dependent, never assumed).
+3. **Numeric index** — a bare integer is tried before the substring match so `"0"` cannot be
+   shadowed by a name; indices are unstable across replug.
+4. **Human-name substring match** (case-insensitive, e.g. "emeet") — unambiguous only; an
+   ambiguous match is rejected with the candidate names.
 
 - **Day-1 P1 task**: probe what nokhwa actually reports for identity on both target cameras
-  (is `UniqueString` populated on macOS?). If empty, identity is carried by registry name +
+  (is the unique ID populated on macOS?). If empty, identity is carried by registry name +
   pinned profile, and the §9 acceptance criteria reflect that mechanism rather than assuming
   the unique-id branch.
 - Startup: enumerate all backends, reconcile against the profile file. A known camera that is
@@ -164,9 +173,15 @@ scale path.
 duration (which also enforces at most one in-flight capture per camera) and re-inserts or
 removes it on the completion/error paths (unplug mid-capture included). Concurrency bound:
 one in-flight capture per camera via the take-out rule, plus a small global cap (4) with
-excess rejected as `device_busy`. LRU cap on warm sessions (e.g. 4) in P2. Auto-open on first
-reference ("open-on-demand") so the agent never has to manage lifecycle explicitly;
+excess rejected as `device_busy`. LRU cap on warm sessions (4, implemented in P1). Auto-open
+on first reference ("open-on-demand") so the agent never has to manage lifecycle explicitly;
 `open_camera`/`close_camera` exist for explicit warm-up and teardown.
+
+**Settled state (implemented).** `SessionEntry` carries a `settled` flag. A session opened by
+a settings read is *open* but not converged, so it must not take the warm capture path; only
+the settle pipeline or `open_camera`'s pre-warm marks it settled. A real change to a
+focus/exposure/zoom/WB control clears it (resending the current value does not). The `warm`
+returned by `capture`/`open_camera` therefore means "open **and** settled".
 
 ## 6. Tool surface (MCP)
 
@@ -176,14 +191,15 @@ a mirrored JSON text block for back-compat; `capture_photo` additionally returns
 the §5 resolution order. All rejections use the single error enum (§4).
 
 ### `list_cameras`
-→ `[{name, backend, unique_id, human_name, status, formats_top: [{w,h,fps,fourcc}],
-controls_supported: [ids], notes}]` — `formats_top` = all supported formats sorted by pixel
-count descending (cap 8), produced in the descriptor→tool mapping, not per backend, so lists
-stay comparable across backends.
+→ `{cameras: [{name, human_name, backend, unique_string, index, status, formats_top:
+[{w,h,fps,fourcc}], controls_supported: [ids], notes}]}` — `formats_top` = all supported
+formats sorted by pixel count descending (cap 8), produced in the descriptor→tool mapping, not
+per backend, so lists stay comparable across backends.
 
 ### `open_camera(camera, format?, settle_ms?)`
-→ `{name, actual_format, settle_ms_used, controls_current}` — pre-warms a session (format +
-settle) without capturing.
+→ `{name, actual_format, settle_ms_used, warm, controls_current}` — pre-warms a session
+(format + settle) without capturing. `warm` is true when an already-open, settled session was
+reused.
 
 ### `capture_photo` — the core tool
 Params: `camera` (name/id; required — this is the switching mechanism),
@@ -198,25 +214,27 @@ settle pipeline runs.
 Flow (canonical order – controls go in **before** settle so §7's convergence window covers
 them): resolve → open-on-demand → apply format (if changed) → apply control overrides →
 settle pipeline (§7) → exposure lock → post-lock delay → grab fresh frame → encode (outside
-any lock) → release/keep session. Any focus/exposure-affecting control change forces a
+any lock) → release/keep session. Any effective focus/exposure/zoom/WB control change forces a
 re-settle (§7).
 Result:
 - `ImageContent` (JPEG, downscaled to `max_inline_width`, q≈85) — what the model sees;
-- text block: `{file_path, actual_width, actual_height, fourcc, settle_ms_used,
-  exposure_locked, controls_applied: {...}, controls_rejected: [{id, reason}],
-  camera, timestamp, inline_width, source: "nokhwa-avf"}` — **quality metadata** so the agent
-  knows the provenance of what it sees (research gap #4). `controls_rejected` reasons come
-  from the §4 enum. `file_path` stays absolute so agents can act on it; see §12 privacy.
+- text block: `{camera, file_path, saved, actual_width, actual_height, fourcc, fps,
+  settle_ms_used, warm, exposure_locked, exposure_lock_reason, controls_applied: [ids],
+  controls_rejected: [{id, code}], inline_width, timestamp, source: "nokhwa-avf"}` —
+  **quality metadata** so the agent knows the provenance of what it sees (research gap #4).
+  `controls_rejected` codes come from the §4 enum. `file_path` is absolute when `save` is
+  true and `null` otherwise; see §12 privacy.
 
 ### `get_camera_settings(camera)`
-→ `{name, status, active_format, controls: [{id, label, current, min, max, step,
-auto_supported, manual_supported}], unsupported: [{requested_id, reason}],
-profile_persisted: {...}}` — `unsupported` reasons use the §4 enum.
+→ `{name, status, active_format, controls: [ControlDescriptor], unsupported: [{requested_id,
+reason}], profile_persisted: {...}}` — `ControlDescriptor` is the §4 type (`id`, `label`,
+`value_type`, `range {min,max,step}`, `default`, `auto_supported`, `manual_supported`,
+`current`); `unsupported` reasons use the §4 enum.
 
 ### `set_camera_settings(camera, controls: {id: value}, persist?)`
-→ `{applied: {id: {old, new}}, rejected: [{id, reason}]}` — same enum; `not_found` means an
-unknown **camera** reference, the control-level codes are `not_supported_by_camera`,
-`not_exposed_by_backend`, `out_of_range`.
+→ `{applied: [{id, old, new}], rejected: [{id, code, message}]}` — same enum; `not_found`
+means an unknown **camera** reference, the control-level codes are
+`not_supported_by_camera`, `not_exposed_by_backend`, `out_of_range`.
 **No silent emulation**: if the hardware/backend doesn't expose a control, it is rejected with
 a reason, never faked with an output filter (kmizu's failure mode). Post-processing filters may
 return later as a separate, explicitly-labeled `image_adjust` tool.
@@ -233,8 +251,9 @@ return later as a separate, explicitly-labeled `image_adjust` tool.
 ### CLI subcommands (same binary, for shell use and debugging)
 - `webcam-mcp` / `webcam-mcp serve` — stdio MCP server (default).
 - `webcam-mcp cameras` — human-readable list (identity + capabilities).
-- `webcam-mcp capture <camera> [--format 1920x1080] [--out f.png] [--lock-exposure] [--settle 4500]`
+- `webcam-mcp capture <camera> [--format 1920x1080] [--out f.png] [--no-lock-exposure] [--settle 4500]`
 - `webcam-mcp controls <camera>` / `webcam-mcp set <camera> focus_auto=1 …`
+- `--config-dir <dir>` is global (isolates profiles + captures).
 
 ## 7. Settle / convergence pipeline (the differentiator)
 
@@ -252,16 +271,21 @@ start, +4.5 s exposure lock, +5.5 s grab).
    `exposure_locked: true/false` + reason if unsupported.
 3. **Post-lock delay**: wait `lock_delay_ms` (default **1000 ms**) so AE settles into the lock
    before the shot — the proven recipe leaves ~1 s between lock and grab.
-4. **Grab**: retry up to 3× on empty/stale buffer. The timeout is a **cooperative deadline**
+4. **Grab**: up to 3 attempts (initial + 2 retries) on empty/stale buffer. The timeout is a
+   **cooperative deadline**
    checked between retry attempts inside the blocking task (~5 s remaining budget): a single
    stuck `frame()` call is not cancellable (`spawn_blocking` tasks cannot be aborted), so worst
    case overshoots by one frame read — covered by the §10 unplug test, and reported as
    `grab_timeout` rather than pretended to be hard.
 
-**Warm path** (session open, format unchanged, no focus/exposure-affecting control change):
-skip the step-1 discard loop and keep the existing exposure lock; go straight to grab (step 4)
-with a short freshness wait. `settle_ms_used` reports what was actually spent (0 + freshness
-wait), which is what makes Goal 2's fast switching measurable.
+**Warm path** (session **settled**, format unchanged, no effective focus/exposure/zoom/WB
+control change): skip the step-1 discard loop and keep the existing exposure lock. A raw
+`flush()` pops one queued frame without converting it, then one converted `grab()` returns the
+next queued frame. `settle_ms_used` reports the flush + grab actually spent (~75 ms at 1080p),
+which is what makes Goal 2's fast switching measurable. A session opened by a settings read is
+not settled and takes the cold path; see §5. **Known limitation:** the queue is a two-slot
+FIFO and `flush()` does not drain it, so after a long idle the grab can return the second
+queued (stale) frame — see §13.
 
 Every capture reports `settle_ms_used`, whether lock applied, and the actual delivered format
 (the device is the source of truth — `capture.swift` proved sessions reset `activeFormat`).
@@ -270,14 +294,17 @@ Every capture reports `settle_ms_used`, whether lock applied, and the actual del
 
 - **Build**: `cargo build --release` → `target/release/webcam-mcp` (single static-ish binary;
   links system AVFoundation/V4L2/MediaFoundation — no ffmpeg, no interpreter).
-- **Qwen Code**: `qwen mcp add webcam /abs/path/to/webcam-mcp` (documented signature
-  `qwen mcp add [options] <name> <commandOrUrl> [args...]`; or the `mcpServers` block in
-  `~/.qwen/settings.json` — that edit needs explicit user confirmation per global QWEN.md).
+- **Qwen Code**: `qwen mcp add webcam /abs/path/to/webcam-mcp/target/release/webcam-mcp`
+  (documented signature `qwen mcp add [options] <name> <commandOrUrl> [args...]`; or the
+  `mcpServers` block in `~/.qwen/settings.json` — that edit needs explicit user confirmation
+  per global QWEN.md).
 - **Any stdio MCP client** (Claude Desktop etc.):
-  `{"mcpServers": {"webcam": {"command": "/abs/path/webcam-mcp"}}}`.
-- **Expected latency**: cold capture ≈ 6–9 s (open + 4.5 s settle + 1 s post-lock +
-  grab/encode); warm same-format ≈ 1–2 s. Clients with short tool timeouts should raise them
-  or pre-warm via `open_camera` — warm sessions are the mitigation, stated dependency and all.
+  `{"mcpServers": {"webcam": {"command": "/abs/path/to/webcam-mcp/target/release/webcam-mcp"}}}`.
+- **Expected latency**: cold capture ≈ 5–7 s (S600 ~5.5 s; built-in ~4.6 s because exposure
+  lock is unsupported); warm same-format ≈ 0.2–0.5 s when exposure is already locked (add
+  `lock_delay_ms` when it is not), including encode. Clients with short tool timeouts should
+  raise them or pre-warm via `open_camera` — warm sessions are the mitigation, stated
+  dependency and all.
 - **macOS TCC**: the Camera prompt is attributed to the **responsible process** — the launching
   client app for a GUI launch, the terminal for a shell launch; a headless/daemon launch may
   surface no prompt at all (verify empirically in P1; Apple's TCC docs were unreachable at plan
@@ -297,7 +324,7 @@ enum, tools `list_cameras`/`open_camera`/`close_camera`/`capture_photo`/`get_cam
 `set_camera_settings` with `outputSchema`/`structuredContent`, settle pipeline (§7 defaults),
 image io (full-res file + inline downscale, triangle filter), TCC denial handling, CLI
 subcommands, README registration docs.
-*Acceptance*: built-in camera and S600 both listed with stable identity (UniqueString or
+*Acceptance*: built-in camera and both S600s listed with stable identity (unique ID or
 name+profile, per the day-1 probe); `capture_photo` returns inline image + full-res file +
 metadata; captures at the formats `probe.swift` reports on this machine (1080p/4K on S600;
 1440p only if the device actually exposes it) report actual format; control probe round-trip on
@@ -308,7 +335,7 @@ alive**; 4K vs 1080p settle CPU/latency measured on the M5 (the settle discard l
 Code after `qwen mcp add`.
 
 **P2 — quality and robustness**
-Settings profiles (persist + re-apply on open), warm-session LRU + idle auto-close,
+Settings profiles (done in P1), warm-session LRU (done in P1), idle auto-close,
 frame-freshness validation (real timestamp where a backend provides one, elapsed-time
 heuristic otherwise), error taxonomy polish (`device_busy`, format-unsupported cases),
 `--http` Streamable HTTP transport flag — **binds 127.0.0.1 by default, auth (token/mTLS)
@@ -322,29 +349,32 @@ name+profile rebind).
 
 **P3 — breadth and hardening**
 Linux (V4L2) + Windows (MSMF) validation on real hardware, CI (fmt/clippy/test, `cargo audit`,
-cross-compile checks), unit tests on mock backend, optional: raw-MJPEG grab path for 4K latency,
-`image_adjust` post-processing tool (labeled), `record_video`, objc2-AVF backend if probing
-showed gaps.
+cross-compile checks), expand mock-backend coverage, optional: raw-MJPEG grab path for 4K
+latency, `image_adjust` post-processing tool (labeled), `record_video`, objc2-AVF backend if
+probing showed gaps.
 *Acceptance*: same binary + same tools work on Linux with a UVC cam; CI green.
 
 ## 10. Verification (end-to-end, on this machine)
 
 1. `cargo build --release && target/release/webcam-mcp cameras` (exercises `nokhwa_initialize()`
-   + enumeration) → expect FaceTime HD camera + EMEET S600 with identity + capabilities.
-2. `target/release/webcam-mcp capture s600 --format 1920x1080 --out /tmp/s600-1080.png` and
-   `--format 3840x2160` at **default settle** (this doubles as the settle-default sanity check)
-   → metadata shows actual dims/fourcc; **this also finally runs the pending sharpness
-   comparison** (point at the textured target — no people — then 1:1 crops via `magick`, per the
-   handoff's open thread).
+   + enumeration) → expect the MacBook Pro built-in camera + two EMEET S600s with distinct
+   identity + capabilities.
+2. `target/release/webcam-mcp capture emeet-smartcam-s600 --format 1920x1080 --out /tmp/s600-1080.png`
+   and `target/release/webcam-mcp capture emeet-smartcam-s600 --format 3840x2160 --out /tmp/s600-4k.png`
+   at **default settle** (this doubles as the settle-default sanity check) → metadata shows
+   actual dims/fourcc; **this also finally runs the pending sharpness comparison** (point at a
+   textured target — no people — then 1:1 crops via `magick`; 1440p only if
+   `webcam-mcp cameras` lists it. See `docs/handoff-20261209-143150.md`).
 3. MCP Inspector: `npx @modelcontextprotocol/inspector target/release/webcam-mcp` → exercise
    all six tools, including a control set/get round-trip and an unsupported-control rejection.
-4. Register in Qwen Code (`qwen mcp add webcam /abs/path/to/webcam-mcp`), then in a fresh
-   session call `list_cameras` + `capture_photo` on each camera and confirm inline image +
-   metadata.
-5. Switch test: `capture_photo` on built-in, then S600, then built-in again — confirm each
+4. Register in Qwen Code (`qwen mcp add webcam /abs/path/to/webcam-mcp/target/release/webcam-mcp`),
+   then in a fresh session call `list_cameras` + `capture_photo` on each camera and confirm
+   inline image + metadata.
+5. Switch test: `capture_photo` on built-in, then each S600, then built-in again — confirm each
    returns the right camera's actual format (built-in ≠ 4K) and warm reuse (no re-open logs).
-6. Unplug test: disconnect S600 mid-session → `capture_photo s600` returns structured
-   `device_offline`; `list_cameras` shows it offline without binding its name to another index.
+6. Unplug test: disconnect one S600 mid-session → `capture_photo emeet-smartcam-s600` returns
+   structured `device_offline`; `list_cameras` shows it offline without binding its name to
+   another index.
 7. TCC denial test: revoke Camera permission for the launching context (System Settings →
    Privacy & Security → Camera, or `tccutil reset Camera` then deny) → `capture_photo` returns
    structured `tcc_denied`; `list_cameras` still works; the server process stays alive.
@@ -386,7 +416,7 @@ showed gaps.
 ## 13. Deviations and upstream bugs found during implementation (2026-12-09)
 
 The P1 implementation exposed four nokhwa 0.10.11 / nokhwa-bindings-macos 0.2.4 defects that
-changed the design:
+changed the design, plus one implementation limitation that remains:
 
 - **Format enumeration is broken on macOS.** The AVFoundation adapter inverts the fourcc
   filter in `compatible_list_by_resolution`, so `compatible_camera_formats()` is empty and
@@ -403,8 +433,8 @@ changed the design:
 - **The frame queue is unbounded.** A warm session accumulates 1080p frames at ~130 MB/s
   while idle, i.e. gigabytes per minute. `nokhwa` and `nokhwa-bindings-macos` are vendored
   with a two-slot queue and a non-blocking send (`vendor/README.md`); an idle-RSS regression
-  test guards it. The cold path flushes the queue after the post-lock delay so the shot is
-  fresh (nokhwa's `frame()` returns the oldest queued frame).
+  test guards it. The cold path flushes before the shot (nokhwa's `frame()` returns the oldest
+  queued frame); the current one-frame flush caveat is in the limitation below.
 - **The session preset overrides the requested format.** `AVCaptureSession` applies its
   default preset (1080p) at `commitConfiguration`, silently undoing an `activeFormat` set
   before the session starts — every capture came back 1920x1080 even for a 640x480 request,
@@ -413,9 +443,19 @@ changed the design:
   recipe). `active_format()` reads the device, so responses state what actually runs; the
   reported `fps` comes from `activeVideoMinFrameDuration`, not the advertised range maximum.
 
-Wire-shape deviations from §6, kept because they are simpler for clients: `status` serializes
-lowercase (`open`/`closed`/`offline`); `capture_photo.controls_applied` is a list of ids;
-`set_camera_settings` returns `applied: [{id, old, new}]` and `rejected: [{id, code, message}]`;
-`ControlDescriptor.range` is `{min, max, step}`. `capture_photo.persist_controls` persists
-applied values through the same path as `set_camera_settings`. TCC denial at startup keeps the
-server alive (empty camera list; every resolve returns `tcc_denied`) instead of exiting.
+- **Warm-path freshness is not fully guaranteed (known limitation).** `CameraSession::flush()`
+  uses the vendored `frame_raw()`, which pops one queued frame but does not drain the two-slot
+  FIFO. After a long idle both slots hold old frames, so the following `grab()` can return the
+  second queued (stale) frame; the cold path has the same risk after its post-lock delay. The
+  one-flush path is what keeps warm captures at ~75 ms; the fix is to drain the queue in
+  `flush()` (a non-blocking `try_recv` loop in the vendored backend) or to use the draining
+  `frame()` path. Track this before relying on warm captures after long idles.
+
+Wire-shape deviations from the original §6 sketch, kept because they are simpler for clients:
+`status` serializes lowercase (`open`/`closed`/`offline`); `capture_photo.controls_applied` is
+a list of ids; `set_camera_settings` returns `applied: [{id, old, new}]` and
+`rejected: [{id, code, message}]`; `ControlDescriptor.range` is `{min, max, step}`;
+`open_camera` adds `warm`; `capture_photo` adds `saved`, `fps` and `warm`, and `file_path` is
+`null` when `save` is false. `capture_photo.persist_controls` persists applied values through
+the same path as `set_camera_settings`. TCC denial keeps the server alive: `list_cameras`
+returns `tcc_denied` and every resolve also returns it, instead of exiting.

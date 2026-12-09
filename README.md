@@ -151,6 +151,10 @@ The hardware suites share the physical cameras, so run them serially.
   (500 ms) is retried, then rejected as `stale_frame`; `capture_photo` reports `frame_age_ms`.
   The grab budget is one absolute deadline covering the flush and the grab, so a slow flush
   cannot silently buy a second budget. A failed control read is an error, not "unlocked".
+- **Reservations and failures**: a capture reserves the camera until its blocking task really
+  finishes, so a dropped client request or timeout cannot wedge it. `grab_timeout`,
+  `stale_frame`, and backend hiccups keep the warm handle (marked unsettled) for the next
+  capture; only unplug, TCC denial, or `device_busy` close it.
 - **macOS controls are reported by what the device really exposes**: mode controls map
   to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = not locked —
   continuous preferred, auto fallback; `false` = locked). Writable on the S600 class:

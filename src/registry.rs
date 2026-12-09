@@ -2,10 +2,12 @@
 //!
 //! - Resolution order: registry name → unique string → unambiguous human-name
 //!   substring → index (flagged unstable).
-//! - `tokio::sync::Mutex<State>`; the lock is held ONLY for map mutations,
+//! - `std::sync::Mutex<State>`; the lock is held ONLY for map mutations,
 //!   never across settle/grab/await. A capture TAKES its session out of the
 //!   map for the duration (⇒ at most one in-flight capture per camera) and
-//!   re-inserts or drops it on completion.
+//!   re-inserts or drops it on completion. A shared `Reservation` keeps the
+//!   camera reserved until the blocking task really finishes, even if the
+//!   async future is dropped.
 //! - Global in-flight cap (default 4) → `device_busy`.
 //! - Profiles in `<config>/webcam-mcp/profiles.json`; a missing camera is
 //!   reported offline and its name is never silently rebound to another index.
@@ -18,9 +20,9 @@ use crate::pipeline::{control_order, pinned_auto_modes, restore_continuous_modes
 use crate::profiles::{Profile, Profiles};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Debug, Clone)]
 pub struct RegistryConfig {
@@ -95,7 +97,47 @@ struct SessionEntry {
     settled: bool,
 }
 
-type CaptureTaskResult<T> = Result<((T, bool), Option<Box<dyn CameraSession + Send>>)>;
+/// Shared reservation for one camera name. The blocking task and the async
+/// caller each hold a clone; whichever drops last releases `busy` and the
+/// global in-flight slot. This covers a dropped future (the task keeps the
+/// reservation until it really finishes) and a panicking task.
+struct ReservationInner {
+    state: Arc<StdMutex<State>>,
+    name: String,
+}
+
+impl Drop for ReservationInner {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.busy.remove(&self.name);
+        state.in_flight = state.in_flight.saturating_sub(1);
+    }
+}
+
+#[derive(Clone)]
+struct Reservation(
+    /// Held for its `Drop` impl; the pointer itself is never read.
+    #[allow(dead_code)]
+    Arc<ReservationInner>,
+);
+
+impl Reservation {
+    fn new(state: Arc<StdMutex<State>>, name: String) -> Self {
+        Self(Arc::new(ReservationInner { state, name }))
+    }
+}
+
+/// Close only when the device handle itself is unusable. A timeout, stale
+/// frame, rejected control, or backend hiccup leaves a usable warm session.
+fn keep_session_on_error(e: &Error) -> bool {
+    !matches!(
+        e,
+        Error::DeviceOffline(_) | Error::TccDenied | Error::DeviceBusy(_)
+    )
+}
 
 #[derive(Default)]
 struct State {
@@ -111,10 +153,12 @@ struct State {
 pub struct Registry {
     backend: Arc<dyn CameraBackend>,
     cfg: RegistryConfig,
-    state: Mutex<State>,
-    profiles: Mutex<Profiles>,
+    /// Synchronous because the reservation Drop must release it; it is only
+    /// ever held for map mutations, never across an await or blocking I/O.
+    state: Arc<StdMutex<State>>,
+    profiles: AsyncMutex<Profiles>,
     /// Serializes `profiles.json` writes (which run in `spawn_blocking`).
-    persist_lock: Mutex<()>,
+    persist_lock: AsyncMutex<()>,
 }
 
 impl Registry {
@@ -123,10 +167,16 @@ impl Registry {
         Self {
             backend,
             cfg,
-            state: Mutex::new(State::default()),
-            profiles: Mutex::new(profiles),
-            persist_lock: Mutex::new(()),
+            state: Arc::new(StdMutex::new(State::default())),
+            profiles: AsyncMutex::new(profiles),
+            persist_lock: AsyncMutex::new(()),
         }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Enumerate the backend and reconcile with persisted profiles.
@@ -141,7 +191,7 @@ impl Registry {
             Err(e @ Error::TccDenied) => {
                 // Keep serving: tools answer `tcc_denied` until permission is
                 // granted and the process restarts (plan §8/§11).
-                let mut state = self.state.lock().await;
+                let mut state = self.state();
                 state.cameras.clear();
                 state.sessions.clear();
                 state.tcc_denied = true;
@@ -151,118 +201,121 @@ impl Registry {
             Err(e) => return Err(e),
         };
 
-        let mut profiles = self.profiles.lock().await;
-        let mut state = self.state.lock().await;
-        state.tcc_denied = false;
-        let mut profiles_changed = false;
+        let (snapshot, profiles_changed, gone) = {
+            let mut profiles = self.profiles.lock().await;
+            let mut state = self.state();
+            state.tcc_denied = false;
+            let mut profiles_changed = false;
 
-        // Match each descriptor to a persisted profile: unique string first,
-        // then human name + last index as the weak fallback (plan §5).
-        let mut matched: Vec<bool> = vec![false; profiles.cameras.len()];
-        let mut seen: Vec<(CameraDescriptor, Option<usize>)> = Vec::new();
-        for d in descriptors {
-            let by_unique = profiles
-                .cameras
-                .iter()
-                .enumerate()
-                .find(|(i, p)| {
-                    !matched[*i] && p.unique_string.is_some() && p.unique_string == d.unique_string
-                })
-                .map(|(i, _)| i);
-            let by_weak = profiles
-                .cameras
-                .iter()
-                .enumerate()
-                .find(|(i, p)| {
-                    !matched[*i]
-                        && p.unique_string.is_none()
-                        && d.unique_string.is_none()
-                        && p.human_name == d.human_name
-                        && p.last_index == Some(d.index)
-                })
-                .map(|(i, _)| i);
-            let idx = by_unique.or(by_weak);
-            if let Some(i) = idx {
-                matched[i] = true;
+            // Match each descriptor to a persisted profile: unique string first,
+            // then human name + last index as the weak fallback (plan §5).
+            let mut matched: Vec<bool> = vec![false; profiles.cameras.len()];
+            let mut seen: Vec<(CameraDescriptor, Option<usize>)> = Vec::new();
+            for d in descriptors {
+                let by_unique = profiles
+                    .cameras
+                    .iter()
+                    .enumerate()
+                    .find(|(i, p)| {
+                        !matched[*i]
+                            && p.unique_string.is_some()
+                            && p.unique_string == d.unique_string
+                    })
+                    .map(|(i, _)| i);
+                let by_weak = profiles
+                    .cameras
+                    .iter()
+                    .enumerate()
+                    .find(|(i, p)| {
+                        !matched[*i]
+                            && p.unique_string.is_none()
+                            && d.unique_string.is_none()
+                            && p.human_name == d.human_name
+                            && p.last_index == Some(d.index)
+                    })
+                    .map(|(i, _)| i);
+                let idx = by_unique.or(by_weak);
+                if let Some(i) = idx {
+                    matched[i] = true;
+                }
+                seen.push((d, idx));
             }
-            seen.push((d, idx));
-        }
 
-        let mut cameras = Vec::new();
-        for (d, idx) in seen {
-            let name = match idx {
-                Some(i) => {
-                    let p = &mut profiles.cameras[i];
-                    if p.last_index != Some(d.index) || p.human_name != d.human_name {
-                        p.last_index = Some(d.index);
-                        p.human_name = d.human_name.clone();
-                        profiles_changed = true;
+            let mut cameras = Vec::new();
+            for (d, idx) in seen {
+                let name = match idx {
+                    Some(i) => {
+                        let p = &mut profiles.cameras[i];
+                        if p.last_index != Some(d.index) || p.human_name != d.human_name {
+                            p.last_index = Some(d.index);
+                            p.human_name = d.human_name.clone();
+                            profiles_changed = true;
+                        }
+                        p.name.clone()
                     }
-                    p.name.clone()
+                    None => {
+                        let name = unique_slug(&d.human_name, &profiles);
+                        profiles.cameras.push(Profile {
+                            name: name.clone(),
+                            backend: d.backend.clone(),
+                            unique_string: d.unique_string.clone(),
+                            last_index: Some(d.index),
+                            human_name: d.human_name.clone(),
+                            format: None,
+                            controls: Default::default(),
+                        });
+                        profiles_changed = true;
+                        name
+                    }
+                };
+                cameras.push(CameraEntry {
+                    name,
+                    descriptor: d,
+                    present: true,
+                });
+            }
+
+            // Persisted cameras that did not appear → offline, name reserved.
+            for (i, p) in profiles.cameras.iter().enumerate() {
+                if matched.get(i).copied().unwrap_or(false) {
+                    continue;
                 }
-                None => {
-                    let name = unique_slug(&d.human_name, &profiles);
-                    profiles.cameras.push(Profile {
-                        name: name.clone(),
-                        backend: d.backend.clone(),
-                        unique_string: d.unique_string.clone(),
-                        last_index: Some(d.index),
-                        human_name: d.human_name.clone(),
-                        format: None,
-                        controls: Default::default(),
-                    });
-                    profiles_changed = true;
-                    name
+                if cameras.iter().any(|c| c.name == p.name) {
+                    continue;
                 }
-            };
-            cameras.push(CameraEntry {
-                name,
-                descriptor: d,
-                present: true,
-            });
-        }
-
-        // Persisted cameras that did not appear → offline, name reserved.
-        for (i, p) in profiles.cameras.iter().enumerate() {
-            if matched.get(i).copied().unwrap_or(false) {
-                continue;
+                cameras.push(CameraEntry {
+                    name: p.name.clone(),
+                    descriptor: CameraDescriptor {
+                        backend: p.backend.clone(),
+                        index: p.last_index.unwrap_or(0),
+                        unique_string: p.unique_string.clone(),
+                        human_name: p.human_name.clone(),
+                    },
+                    present: false,
+                });
             }
-            if cameras.iter().any(|c| c.name == p.name) {
-                continue;
-            }
-            cameras.push(CameraEntry {
-                name: p.name.clone(),
-                descriptor: CameraDescriptor {
-                    backend: p.backend.clone(),
-                    index: p.last_index.unwrap_or(0),
-                    unique_string: p.unique_string.clone(),
-                    human_name: p.human_name.clone(),
-                },
-                present: false,
-            });
-        }
 
-        // Sessions for cameras that vanished are closed after the state lock is
-        // released: dropping a Camera stops its stream (blocking I/O).
-        let mut gone: Vec<(Box<dyn CameraSession + Send>, Vec<String>)> = Vec::new();
-        let mut kept = HashMap::new();
-        for (name, entry) in state.sessions.drain() {
-            if cameras.iter().any(|c| c.present && c.name == name) {
-                kept.insert(name, entry);
-            } else {
-                let pinned = profiles
-                    .get(&name)
-                    .map(|p| pinned_auto_modes(p.controls.keys().map(String::as_str)))
-                    .unwrap_or_default();
-                gone.push((entry.session, pinned));
+            // Sessions for cameras that vanished are closed after the state lock is
+            // released: dropping a Camera stops its stream (blocking I/O).
+            let mut gone: Vec<(Box<dyn CameraSession + Send>, Vec<String>)> = Vec::new();
+            let mut kept = HashMap::new();
+            for (name, entry) in state.sessions.drain() {
+                if cameras.iter().any(|c| c.present && c.name == name) {
+                    kept.insert(name, entry);
+                } else {
+                    let pinned = profiles
+                        .get(&name)
+                        .map(|p| pinned_auto_modes(p.controls.keys().map(String::as_str)))
+                        .unwrap_or_default();
+                    gone.push((entry.session, pinned));
+                }
             }
-        }
-        state.sessions = kept;
-        state.cameras = cameras;
+            state.sessions = kept;
+            state.cameras = cameras;
 
-        let snapshot = profiles.clone();
-        drop(state);
-        drop(profiles);
+            let snapshot = profiles.clone();
+            (snapshot, profiles_changed, gone)
+        };
 
         if !gone.is_empty() {
             tokio::task::spawn_blocking(move || {
@@ -280,7 +333,7 @@ impl Registry {
 
     /// All known cameras, sorted by registry name.
     pub async fn list(&self) -> Vec<CameraSummary> {
-        let state = self.state.lock().await;
+        let state = self.state();
         let mut out: Vec<CameraSummary> = state
             .cameras
             .iter()
@@ -293,13 +346,13 @@ impl Registry {
     /// Enumeration was refused by macOS TCC; tools should answer `tcc_denied`
     /// rather than an empty camera list.
     pub async fn tcc_denied(&self) -> bool {
-        self.state.lock().await.tcc_denied
+        self.state().tcc_denied
     }
 
     /// Resolution order (plan §5): registry name → unique string →
     /// unambiguous human-name substring → index (unstable).
     pub async fn resolve(&self, reference: &str) -> Result<CameraSummary> {
-        let state = self.state.lock().await;
+        let state = self.state();
         let entry = self.resolve_locked(&state, reference)?;
         Ok(Self::summary(&state, entry))
     }
@@ -307,7 +360,7 @@ impl Registry {
     /// Capabilities for one camera (blocking backend call, off the reactor).
     pub async fn capabilities(&self, reference: &str) -> Result<crate::backend::Capabilities> {
         let entry = {
-            let state = self.state.lock().await;
+            let state = self.state();
             self.resolve_locked(&state, reference)?.clone()
         };
         if !entry.present {
@@ -387,8 +440,8 @@ impl Registry {
         T: Send + 'static,
         F: FnOnce(&mut dyn CameraSession, bool) -> Result<(T, bool)> + Send + 'static,
     {
-        let (entry, session, warm) = {
-            let mut state = self.state.lock().await;
+        let (entry, session, warm, reservation) = {
+            let mut state = self.state();
             let entry = self.resolve_locked(&state, reference)?.clone();
             if !entry.present {
                 return Err(Error::DeviceOffline(entry.name));
@@ -407,12 +460,13 @@ impl Registry {
             }
             state.busy.insert(entry.name.clone());
             state.in_flight += 1;
+            let reservation = Reservation::new(self.state.clone(), entry.name.clone());
             let (session, settled_before) = match state.sessions.remove(&entry.name) {
                 Some(e) => (Some(e.session), e.settled),
                 None => (None, false),
             };
             let warm = session.is_some() && settled_before;
-            (entry, session, warm)
+            (entry, session, warm, reservation)
         };
 
         let backend = self.backend.clone();
@@ -427,70 +481,102 @@ impl Registry {
         let descriptor = entry.descriptor.clone();
 
         let pinned_for_close = pinned_modes.clone();
+        let warm_cap = self.cfg.warm_cap;
+        let task_reservation = reservation.clone();
         let joined = tokio::task::spawn_blocking(move || {
+            // Keep the reservation alive for the whole blocking task. If the
+            // async caller is dropped, this clone releases only when the task
+            // really finishes.
+            let _task_reservation = task_reservation;
             let mut session = match session {
                 Some(s) => s,
-                None => open_session(
+                None => match open_session(
                     backend.as_ref(),
                     &descriptor,
                     profile.as_ref(),
                     open_format.as_ref(),
-                )?,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return (Err(e), None),
+                },
             };
             match f(session.as_mut(), warm) {
-                Ok((value, settled_after)) => Ok(((value, settled_after), Some(session))),
+                Ok((value, settled_after)) => {
+                    if warm_cap == 0 {
+                        restore_continuous_modes(session.as_mut(), &pinned_for_close);
+                        let _ = session.close();
+                        (Ok((value, settled_after)), None)
+                    } else {
+                        (Ok((value, settled_after)), Some(session))
+                    }
+                }
+                Err(e) if keep_session_on_error(&e) => {
+                    // Transient failure: keep the warm handle, discard queued
+                    // frames, and let the next capture re-settle it.
+                    let _ = session.flush();
+                    if warm_cap == 0 {
+                        restore_continuous_modes(session.as_mut(), &pinned_for_close);
+                        let _ = session.close();
+                        (Err(e), None)
+                    } else {
+                        (Err(e), Some(session))
+                    }
+                }
                 Err(e) => {
                     restore_continuous_modes(session.as_mut(), &pinned_for_close);
                     let _ = session.close();
-                    Err(e)
+                    (Err(e), None)
                 }
             }
         })
         .await;
 
-        // A panic must still release the reservation: otherwise the camera is
-        // wedged in `busy` and the global in-flight slot leaks forever.
-        let result: CaptureTaskResult<T> = match joined {
-            Ok(result) => result,
-            Err(e) => Err(Error::Backend(format!("capture task panicked: {e}"))),
+        let (value_result, session) = match joined {
+            Ok(outcome) => outcome,
+            Err(e) => (
+                Err(Error::Backend(format!("capture task panicked: {e}"))),
+                None,
+            ),
         };
 
-        let mut evicted: Option<Box<dyn CameraSession + Send>> = None;
+        let mut evicted: Option<(String, Box<dyn CameraSession + Send>, Reservation)> = None;
         let out = {
-            let mut state = self.state.lock().await;
-            state.busy.remove(&entry.name);
-            state.in_flight = state.in_flight.saturating_sub(1);
-            match result {
-                Ok(((value, settled_after), session)) => {
-                    if let Some(s) = session {
-                        if self.cfg.warm_cap == 0 {
-                            evicted = Some(s);
-                        } else {
-                            state.sessions.insert(
-                                entry.name.clone(),
-                                SessionEntry {
-                                    session: s,
-                                    opened_at: Instant::now(),
-                                    settled: settled_after,
-                                },
-                            );
-                            while state.sessions.len() > self.cfg.warm_cap {
-                                let victim = state
-                                    .sessions
-                                    .iter()
-                                    .min_by_key(|(_, e)| e.opened_at)
-                                    .map(|(k, _)| k.clone());
-                                match victim {
-                                    Some(v) => {
-                                        evicted = state.sessions.remove(&v).map(|e| e.session);
-                                    }
-                                    None => break,
-                                }
+            let mut state = self.state();
+            let settled_after = value_result
+                .as_ref()
+                .ok()
+                .map(|(_, settled)| *settled)
+                .unwrap_or(false);
+            if let Some(s) = session {
+                state.sessions.insert(
+                    entry.name.clone(),
+                    SessionEntry {
+                        session: s,
+                        opened_at: Instant::now(),
+                        settled: settled_after,
+                    },
+                );
+                while state.sessions.len() > warm_cap {
+                    let victim = state
+                        .sessions
+                        .iter()
+                        .min_by_key(|(_, e)| e.opened_at)
+                        .map(|(k, _)| k.clone());
+                    match victim {
+                        Some(v) => {
+                            if let Some(e) = state.sessions.remove(&v) {
+                                state.busy.insert(v.clone());
+                                state.in_flight += 1;
+                                let reservation = Reservation::new(self.state.clone(), v.clone());
+                                evicted = Some((v, e.session, reservation));
                             }
                         }
+                        None => break,
                     }
-                    Ok((value, warm))
                 }
+            }
+            match value_result {
+                Ok((value, _)) => Ok((value, warm)),
                 Err(e) => {
                     if matches!(e, Error::DeviceOffline(_) | Error::TccDenied) {
                         if let Some(c) = state.cameras.iter_mut().find(|c| c.name == entry.name) {
@@ -502,10 +588,13 @@ impl Registry {
             }
         };
 
-        if let Some(s) = evicted {
-            // Best-effort close off the reactor; do not hold anything waiting on it.
-            let pinned = pinned_modes.clone();
+        if let Some((name, s, reservation)) = evicted {
+            let pinned = self.auto_modes_pinned(&name).await;
+            let task_reservation = reservation.clone();
+            // Best-effort close off the reactor; the task owns the reservation
+            // until the device handle is actually closed.
             tokio::task::spawn_blocking(move || {
+                let _task_reservation = task_reservation;
                 let mut s = s;
                 restore_continuous_modes(s.as_mut(), &pinned);
                 let _ = s.close();
@@ -647,18 +736,23 @@ impl Registry {
     pub async fn close(&self, reference: &str) -> Result<(bool, bool)> {
         let name = self.resolve(reference).await?.name;
         let pinned = self.auto_modes_pinned(&name).await;
-        let session = {
-            let mut state = self.state.lock().await;
+        let (session, reservation) = {
+            let mut state = self.state();
             if state.busy.contains(&name) {
                 return Err(Error::DeviceBusy(format!(
                     "'{name}' has a capture in flight"
                 )));
             }
-            state.sessions.remove(&name)
+            state.busy.insert(name.clone());
+            state.in_flight += 1;
+            let reservation = Reservation::new(self.state.clone(), name.clone());
+            (state.sessions.remove(&name), reservation)
         };
         match session {
             Some(entry) => {
+                let task_reservation = reservation.clone();
                 tokio::task::spawn_blocking(move || {
+                    let _task_reservation = task_reservation;
                     let mut s = entry.session;
                     restore_continuous_modes(s.as_mut(), &pinned);
                     s.close()
@@ -1100,6 +1194,107 @@ mod tests {
         assert_eq!(current("focus_auto"), Some(ControlValue::Bool(true)));
     }
 
+    /// Eviction closes the victim off the reactor while its reservation keeps
+    /// the name busy. A capture racing that close gets `device_busy`; retry
+    /// briefly until the close task releases it.
+    async fn capture_when_free(reg: &Registry, name: &str) -> (ActiveFormat, bool) {
+        for _ in 0..100 {
+            match reg.capture(name, |s, _| s.active_format()).await {
+                Ok(v) => return v,
+                Err(Error::DeviceBusy(_)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                Err(e) => panic!("capture {name} failed: {e}"),
+            }
+        }
+        panic!("{name} stayed busy after eviction");
+    }
+
+    #[tokio::test]
+    async fn transient_grab_timeout_keeps_the_session() {
+        let (reg, backend) = registry("transient").await;
+        let err = reg
+            .capture("s600", |_, _| Err::<(), Error>(Error::GrabTimeout))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "grab_timeout");
+
+        let (_, warm) = reg
+            .capture("s600", |s, warm| {
+                assert!(!warm, "a kept session is unsettled, not warm");
+                s.active_format()
+            })
+            .await
+            .unwrap();
+        assert!(!warm);
+        assert_eq!(
+            *backend.open_count.lock().unwrap(),
+            1,
+            "a transient error must keep the warm handle, not reopen"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_during_capture_is_busy() {
+        let (reg, _) = registry("close-busy").await;
+        let reg = Arc::new(reg);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let r2 = reg.clone();
+        let handle = tokio::spawn(async move {
+            r2.capture("s600", move |s, _| {
+                let _ = started_tx.send(());
+                release_rx.recv().expect("release capture");
+                s.active_format()
+            })
+            .await
+        });
+        started_rx.await.expect("capture started");
+        assert!(matches!(reg.close("s600").await, Err(Error::DeviceBusy(_))));
+        release_tx.send(()).unwrap();
+        handle.await.unwrap().unwrap();
+        assert_eq!(reg.close("s600").await.unwrap(), (true, true));
+    }
+
+    #[tokio::test]
+    async fn dropped_future_releases_the_reservation() {
+        let (reg, _) = registry("dropped").await;
+        let reg = Arc::new(reg);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let r2 = reg.clone();
+        let handle = tokio::spawn(async move {
+            r2.capture("s600", move |s, _| {
+                let _ = started_tx.send(());
+                release_rx.recv().expect("release capture");
+                s.active_format()
+            })
+            .await
+        });
+        started_rx.await.expect("capture started");
+
+        // Drop the async future while the blocking task still runs. The task
+        // clone must keep the camera reserved until it really finishes.
+        handle.abort();
+        let _ = handle.await;
+        assert!(matches!(
+            reg.capture("s600", |s, _| s.active_format()).await,
+            Err(Error::DeviceBusy(_))
+        ));
+
+        release_tx.send(()).unwrap();
+        for _ in 0..100 {
+            match reg.capture("s600", |s, _| s.active_format()).await {
+                Ok(_) => return,
+                Err(Error::DeviceBusy(_)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                Err(e) => panic!("capture after release failed: {e}"),
+            }
+        }
+        panic!("the reservation never released");
+    }
+
     #[tokio::test]
     async fn eviction_respects_warm_cap() {
         let backend = Arc::new(MockBackend::new());
@@ -1116,10 +1311,9 @@ mod tests {
         reg.capture("emeet", |s, _| s.active_format())
             .await
             .unwrap();
-        // built-in was evicted, so capturing it again must re-open.
-        reg.capture("macbook-pro-camera", |s, _| s.active_format())
-            .await
-            .unwrap();
+        // built-in was evicted, so capturing it again must re-open (after the
+        // eviction close releases its reservation).
+        capture_when_free(&reg, "macbook-pro-camera").await;
         assert_eq!(*backend.open_count.lock().unwrap(), 3);
     }
 }

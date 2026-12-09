@@ -167,15 +167,24 @@ enable `camera-sync-impl`, run **every** `CameraSession` call inside `tokio::tas
 pattern) is the noted upgrade if the feature proves unsound, and actor-per-camera remains the
 scale path.
 
-**Registry lock protocol.** Warm-session cache: opened sessions kept in a
-`tokio::sync::Mutex<HashMap<Name, SessionEntry>>`. The lock is held **only for map mutations**
-– never across settle/grab/await. A capture **takes its `SessionEntry` out of the map** for its
-duration (which also enforces at most one in-flight capture per camera) and re-inserts or
-removes it on the completion/error paths (unplug mid-capture included). Concurrency bound:
-one in-flight capture per camera via the take-out rule, plus a small global cap (4) with
-excess rejected as `device_busy`. LRU cap on warm sessions (4, implemented in P1). Auto-open
-on first reference ("open-on-demand") so the agent never has to manage lifecycle explicitly;
-`open_camera`/`close_camera` exist for explicit warm-up and teardown.
+**Registry lock protocol.** Warm-session cache: opened sessions kept behind a
+`std::sync::Mutex<State>`. The lock is held **only for map mutations** – never across
+settle/grab/await. A capture **takes its `SessionEntry` out of the map** for its duration
+(which also enforces at most one in-flight capture per camera) and re-inserts or removes it on
+the completion/error paths (unplug mid-capture included). A shared `Reservation` (an `Arc`
+held by both the async caller and the blocking task) releases the `busy` entry and global
+in-flight slot when the blocking task really finishes, so a dropped future or a panicking task
+cannot wedge a camera. Close and LRU eviction take the same reservation and hold it until the
+device handle is closed. Concurrency bound: one in-flight capture per camera via the take-out
+rule, plus a small global cap (4) with excess rejected as `device_busy`. LRU cap on warm
+sessions (4, implemented in P1). Auto-open on first reference ("open-on-demand") so the agent
+never has to manage lifecycle explicitly; `open_camera`/`close_camera` exist for explicit
+warm-up and teardown.
+
+**Transient failures (implemented).** Only `device_offline`, `tcc_denied`, and `device_busy`
+close the session. A `grab_timeout`, `stale_frame`, backend hiccup, or rejected control keeps
+the warm handle, flushes queued frames, and re-inserts it **unsettled** so the next capture
+re-settles without reopening the device.
 
 **Settled state (implemented).** `SessionEntry` carries a `settled` flag. A session opened by
 a settings read is *open* but not converged, so it must not take the warm capture path; only

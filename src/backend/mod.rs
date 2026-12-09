@@ -78,7 +78,7 @@ impl Error {
 
 /// Tool-facing control value (plan §4). schemars emits the tool input schema
 /// from this; the CLI parses `key=value` against the same type.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ControlValue {
     Bool(bool),
@@ -98,14 +98,14 @@ impl std::fmt::Display for ControlValue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum ValueType {
     Bool,
     Int,
     Float,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Range {
     pub min: f64,
     pub max: f64,
@@ -113,7 +113,7 @@ pub struct Range {
 }
 
 /// What a camera exposes for one control (plan §4 `ControlState`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ControlDescriptor {
     /// Tool-facing snake_case name (`brightness`, `focus_auto`, ...).
     pub id: String,
@@ -126,7 +126,7 @@ pub struct ControlDescriptor {
     pub current: Option<ControlValue>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FormatDescriptor {
     pub width: u32,
     pub height: u32,
@@ -136,7 +136,7 @@ pub struct FormatDescriptor {
 }
 
 /// Partial format request — fields left `None` are chosen by the backend.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FormatRequest {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -146,7 +146,7 @@ pub struct FormatRequest {
 
 /// The format actually in effect — the device is the source of truth
 /// (plan §7: sessions reset `activeFormat`; never assume the request stuck).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ActiveFormat {
     pub width: u32,
     pub height: u32,
@@ -154,14 +154,14 @@ pub struct ActiveFormat {
     pub fourcc: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Capabilities {
     pub formats: Vec<FormatDescriptor>,
     pub controls: Vec<ControlDescriptor>,
 }
 
 /// Raw enumeration result (plan §4 `CameraDescriptor`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CameraDescriptor {
     /// Backend id: `"nokhwa-avf"`, `"nokhwa-v4l2"`, `"mock"`, ...
     pub backend: String,

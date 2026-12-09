@@ -41,14 +41,14 @@ impl RegistryConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub enum CameraStatus {
     Open,
     Closed,
     Offline,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct CameraSummary {
     pub name: String,
     pub human_name: String,
@@ -58,21 +58,21 @@ pub struct CameraSummary {
     pub status: CameraStatus,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct ControlChange {
     pub id: String,
     pub old: Option<ControlValue>,
     pub new: ControlValue,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct ControlRejection {
     pub id: String,
     pub code: String,
     pub message: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct SettingsOutcome {
     pub applied: Vec<ControlChange>,
     pub rejected: Vec<ControlRejection>,

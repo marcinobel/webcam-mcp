@@ -202,6 +202,10 @@ fn format_requests_match_or_reject() {
             (width, height),
             "requested {width}x{height}, got {actual:?}"
         );
+        assert!(
+            !actual.fps_estimated,
+            "macOS reports a real duration; fps must not be estimated"
+        );
         if let Some(fps) = fps {
             assert!(
                 (actual.fps - fps).abs() < 0.5,
@@ -317,6 +321,29 @@ fn set_format_rebuilds_and_restores_on_failure() {
     let frame = session.grab().expect("grab after failed change");
     assert_eq!((frame.width, frame.height), (1280, 720));
     println!("set_format: 640x480 -> 1280x720; 120 fps rejected and old format restored");
+    session.close().ok();
+}
+
+#[test]
+#[ignore]
+fn unknown_and_read_only_controls_have_distinct_codes() {
+    let backend = NokhwaBackend::new();
+    let cameras = backend.list().expect("enumerate");
+    let cam = cameras
+        .iter()
+        .find(|c| c.human_name.to_lowercase().contains("s600"))
+        .expect("S600 present");
+    let mut session = backend.open(cam, None).expect("open camera");
+
+    let unknown = session
+        .set_control("definitely_not_a_control", ControlValue::Bool(true))
+        .expect_err("unknown control must fail");
+    assert_eq!(unknown.code(), "not_supported_by_camera");
+    let read_only = session
+        .set_control("iso", ControlValue::Int(200))
+        .expect_err("read-only control must fail");
+    assert_eq!(read_only.code(), "not_exposed_by_backend");
+    println!("unknown -> not_supported_by_camera; iso -> not_exposed_by_backend");
     session.close().ok();
 }
 

@@ -97,6 +97,12 @@ struct SessionEntry {
     settled: bool,
 }
 
+type CaptureTaskResult<T> = (
+    Result<(T, bool)>,
+    Option<Box<dyn CameraSession + Send>>,
+    Vec<ControlRejection>,
+);
+
 /// Shared reservation for one camera name. The blocking task and the async
 /// caller each hold a clone; whichever drops last releases `busy` and the
 /// global in-flight slot. This covers a dropped future (the task keeps the
@@ -145,6 +151,8 @@ struct State {
     sessions: HashMap<String, SessionEntry>,
     busy: HashSet<String>,
     in_flight: usize,
+    /// Persisted controls rejected when a session was opened, keyed by camera.
+    open_errors: HashMap<String, Vec<ControlRejection>>,
     /// Enumeration was refused by macOS TCC. Keep the server alive and let
     /// each tool answer with `tcc_denied` instead of exiting at startup.
     tcc_denied: bool,
@@ -488,6 +496,7 @@ impl Registry {
             // async caller is dropped, this clone releases only when the task
             // really finishes.
             let _task_reservation = task_reservation;
+            let mut open_errors = Vec::new();
             let mut session = match session {
                 Some(s) => s,
                 None => match open_session(
@@ -496,8 +505,11 @@ impl Registry {
                     profile.as_ref(),
                     open_format.as_ref(),
                 ) {
-                    Ok(s) => s,
-                    Err(e) => return (Err(e), None),
+                    Ok((s, errors)) => {
+                        open_errors = errors;
+                        s
+                    }
+                    Err(e) => return (Err(e), None, Vec::new()),
                 },
             };
             match f(session.as_mut(), warm) {
@@ -505,9 +517,9 @@ impl Registry {
                     if warm_cap == 0 {
                         restore_continuous_modes(session.as_mut(), &pinned_for_close);
                         let _ = session.close();
-                        (Ok((value, settled_after)), None)
+                        (Ok((value, settled_after)), None, open_errors)
                     } else {
-                        (Ok((value, settled_after)), Some(session))
+                        (Ok((value, settled_after)), Some(session), open_errors)
                     }
                 }
                 Err(e) if keep_session_on_error(&e) => {
@@ -517,31 +529,35 @@ impl Registry {
                     if warm_cap == 0 {
                         restore_continuous_modes(session.as_mut(), &pinned_for_close);
                         let _ = session.close();
-                        (Err(e), None)
+                        (Err(e), None, open_errors)
                     } else {
-                        (Err(e), Some(session))
+                        (Err(e), Some(session), open_errors)
                     }
                 }
                 Err(e) => {
                     restore_continuous_modes(session.as_mut(), &pinned_for_close);
                     let _ = session.close();
-                    (Err(e), None)
+                    (Err(e), None, open_errors)
                 }
             }
         })
         .await;
 
-        let (value_result, session) = match joined {
+        let (value_result, session, open_errors): CaptureTaskResult<T> = match joined {
             Ok(outcome) => outcome,
             Err(e) => (
                 Err(Error::Backend(format!("capture task panicked: {e}"))),
                 None,
+                Vec::new(),
             ),
         };
 
         let mut evicted: Option<(String, Box<dyn CameraSession + Send>, Reservation)> = None;
         let out = {
             let mut state = self.state();
+            if !open_errors.is_empty() {
+                state.open_errors.insert(entry.name.clone(), open_errors);
+            }
             let settled_after = value_result
                 .as_ref()
                 .ok()
@@ -731,6 +747,13 @@ impl Registry {
             .unwrap_or_default()
     }
 
+    /// Persisted controls rejected when this camera was last opened. One-shot:
+    /// the caller reports them and the next open starts clean.
+    pub fn take_apply_errors(&self, name: &str) -> Vec<ControlRejection> {
+        let mut state = self.state();
+        state.open_errors.remove(name).unwrap_or_default()
+    }
+
     /// Close a camera's warm session. Idempotent: closing a non-open camera
     /// succeeds with `was_warm = false`.
     pub async fn close(&self, reference: &str) -> Result<(bool, bool)> {
@@ -845,11 +868,12 @@ fn open_session(
     d: &CameraDescriptor,
     profile: Option<&Profile>,
     format: Option<&FormatRequest>,
-) -> Result<Box<dyn CameraSession + Send>> {
+) -> Result<(Box<dyn CameraSession + Send>, Vec<ControlRejection>)> {
     // A caller-provided format wins over the persisted profile so a cold
     // capture does not open at the profile format and immediately rebuild.
     let fmt = format.or_else(|| profile.and_then(|p| p.format.as_ref()));
     let mut session = backend.open(d, fmt)?;
+    let mut errors = Vec::new();
     if let Some(p) = profile {
         for (id, value) in &p.controls {
             if let Err(e) = session.set_control(id, value.clone()) {
@@ -859,10 +883,15 @@ fn open_session(
                     error = %e,
                     "persisted control rejected on open"
                 );
+                errors.push(ControlRejection {
+                    id: id.clone(),
+                    code: e.code().to_string(),
+                    message: e.to_string(),
+                });
             }
         }
     }
-    Ok(session)
+    Ok((session, errors))
 }
 
 fn slugify(s: &str) -> String {

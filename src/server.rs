@@ -122,8 +122,10 @@ impl WebcamServer {
         let summaries = self.registry.list().await;
         let mut cameras = Vec::with_capacity(summaries.len());
         for s in summaries {
-            let (formats_top, controls_supported) = if s.status == CameraStatus::Offline {
-                (Vec::new(), Vec::new())
+            let (formats_top, controls_supported, capabilities_error) = if s.status
+                == CameraStatus::Offline
+            {
+                (Vec::new(), Vec::new(), None)
             } else {
                 match self.registry.capabilities(&s.name).await {
                     Ok(caps) => {
@@ -132,11 +134,11 @@ impl WebcamServer {
                             .sort_by_key(|f| std::cmp::Reverse(f.width as u64 * f.height as u64));
                         formats.truncate(8);
                         let controls = caps.controls.iter().map(|c| c.id.clone()).collect();
-                        (formats, controls)
+                        (formats, controls, None)
                     }
                     Err(e) => {
                         tracing::warn!(camera = %s.name, error = %e, "capabilities probe failed");
-                        (Vec::new(), Vec::new())
+                        (Vec::new(), Vec::new(), Some(e.to_string()))
                     }
                 }
             };
@@ -154,6 +156,7 @@ impl WebcamServer {
                 status: s.status,
                 formats_top,
                 controls_supported,
+                capabilities_error,
                 notes,
             });
         }
@@ -201,12 +204,14 @@ impl WebcamServer {
             .await;
         match result {
             Ok(((actual_format, controls_current, settle_ms_used, warm), _)) => {
+                let apply_errors = self.registry.take_apply_errors(&summary.name);
                 ok_json(OpenCameraOutput {
                     name: summary.name,
                     actual_format,
                     settle_ms_used,
                     warm,
                     controls_current,
+                    apply_errors,
                 })
             }
             Err(e) => tool_error(&e),
@@ -309,6 +314,7 @@ impl WebcamServer {
             Err(e) => return tool_error(&Error::Backend(format!("encode task panicked: {e}"))),
         };
 
+        let apply_errors = self.registry.take_apply_errors(&summary.name);
         let out = CapturePhotoOutput {
             camera: summary.name,
             file_path,
@@ -317,6 +323,7 @@ impl WebcamServer {
             actual_height: outcome.actual_format.height,
             fourcc: outcome.actual_format.fourcc.clone(),
             fps: outcome.actual_format.fps,
+            fps_estimated: outcome.actual_format.fps_estimated,
             settle_ms_used: outcome.settle_ms_used,
             frame_age_ms,
             warm: outcome.warm,
@@ -328,6 +335,7 @@ impl WebcamServer {
                 .into_iter()
                 .map(|(id, code)| RejectedControl { id, code })
                 .collect(),
+            apply_errors,
             inline_width,
             timestamp: captured_at.to_rfc3339(),
             source: self.source.clone(),
@@ -369,19 +377,33 @@ impl WebcamServer {
             .map(|s| s.status)
             .unwrap_or(summary.status);
         let profile_persisted = self.registry.profile_controls(&summary.name).await;
-        let unsupported = profile_persisted
-            .keys()
-            .filter(|id| !controls.iter().any(|c| &c.id == *id))
-            .map(|id| UnsupportedControl {
-                requested_id: id.clone(),
-                reason: Error::NotSupportedByCamera {
-                    control: id.clone(),
-                    reason: "not exposed by this camera".into(),
-                }
-                .code()
-                .to_string(),
+        // Open-time rejections carry the real backend reason; keep them ahead
+        // of the generic "not exposed" entries and avoid duplicates.
+        let mut unsupported: Vec<UnsupportedControl> = self
+            .registry
+            .take_apply_errors(&summary.name)
+            .into_iter()
+            .map(|e| UnsupportedControl {
+                requested_id: e.id,
+                reason: format!("{}: {}", e.code, e.message),
             })
             .collect();
+        for id in profile_persisted
+            .keys()
+            .filter(|id| !controls.iter().any(|c| &c.id == *id))
+        {
+            if !unsupported.iter().any(|u| &u.requested_id == id) {
+                unsupported.push(UnsupportedControl {
+                    requested_id: id.clone(),
+                    reason: Error::NotSupportedByCamera {
+                        control: id.clone(),
+                        reason: "not exposed by this camera".into(),
+                    }
+                    .code()
+                    .to_string(),
+                });
+            }
+        }
         ok_json(GetCameraSettingsOutput {
             name: summary.name,
             status,
@@ -416,10 +438,15 @@ impl WebcamServer {
             .set_settings(&summary.name, controls, args.persist)
             .await
         {
-            Ok(outcome) => ok_json(SetCameraSettingsOutput {
-                applied: outcome.applied,
-                rejected: outcome.rejected,
-            }),
+            Ok(mut outcome) => {
+                outcome
+                    .rejected
+                    .extend(self.registry.take_apply_errors(&summary.name));
+                ok_json(SetCameraSettingsOutput {
+                    applied: outcome.applied,
+                    rejected: outcome.rejected,
+                })
+            }
             Err(e) => tool_error(&e),
         }
     }
@@ -543,6 +570,78 @@ mod tests {
         let props = schema.get("properties").unwrap();
         assert!(props.get("camera").is_some());
         assert!(props.get("dir").is_none());
+    }
+
+    #[tokio::test]
+    async fn list_cameras_reports_capability_probe_failure() {
+        let mut backend = MockBackend::new();
+        backend.fail_capabilities_with = Some(Error::Backend("probe failed".into()));
+        let backend = Arc::new(backend);
+        let dir = temp_dir("cap-fail");
+        let registry = Arc::new(Registry::new(
+            backend,
+            RegistryConfig::with_config_dir(dir.clone()),
+        ));
+        registry.refresh().await.unwrap();
+        let captures = Arc::new(CaptureDir::new(dir.join("captures")).unwrap());
+        let server = WebcamServer::new(registry, captures, SettleConfig::default(), "mock");
+
+        let result = server.list_cameras(Parameters(ListCamerasArgs {})).await;
+        let structured = result.structured_content.expect("structuredContent");
+        let s600 = structured["cameras"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "emeet-smartcam-s600")
+            .expect("S600 listed");
+        assert!(s600["formats_top"].as_array().unwrap().is_empty());
+        assert!(
+            s600["capabilities_error"]
+                .as_str()
+                .unwrap()
+                .contains("probe failed"),
+            "capability failure must be visible: {s600}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_camera_reports_persisted_control_rejections() {
+        let (server, backend) = server("open-errors").await;
+        let mut controls = BTreeMap::new();
+        controls.insert("brightness".to_string(), ControlValue::Int(60));
+        let set = server
+            .set_camera_settings(Parameters(SetCameraSettingsArgs {
+                camera: "s600".into(),
+                controls,
+                persist: true,
+            }))
+            .await;
+        assert_eq!(set.is_error, Some(false));
+        server
+            .close_camera(Parameters(CloseCameraArgs {
+                camera: "s600".into(),
+            }))
+            .await;
+
+        *backend.reject_control_on_open.lock().unwrap() = Some("brightness".into());
+        let open = server
+            .open_camera(Parameters(OpenCameraArgs {
+                camera: "s600".into(),
+                format: None,
+                settle_ms: Some(0),
+            }))
+            .await;
+        let sc = open.structured_content.expect("structuredContent");
+        let errors = sc["apply_errors"].as_array().expect("apply_errors");
+        assert_eq!(errors.len(), 1, "expected one open rejection: {sc}");
+        assert_eq!(errors[0]["id"], "brightness");
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("injected open rejection"),
+            "the real reason must be reported: {sc}"
+        );
     }
 
     #[tokio::test]

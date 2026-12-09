@@ -41,11 +41,14 @@ const WANTED_FORMATS: &[FrameFormat] = &[
 const DEFAULT_WIDTH: u32 = 1920;
 const DEFAULT_HEIGHT: u32 = 1080;
 const DEFAULT_FPS: u32 = 30;
+/// Capability probes are expensive; a cached answer older than this is
+/// refreshed (plan §6).
+const CAPS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct NokhwaBackend {
     /// Capabilities cache keyed by unique id (or human name when absent), so
     /// `list_cameras` never opens a second handle on an already-open camera.
-    caps_cache: Mutex<HashMap<String, Capabilities>>,
+    caps_cache: Mutex<HashMap<String, (Instant, Capabilities)>>,
 }
 
 impl NokhwaBackend {
@@ -190,6 +193,7 @@ fn active_from(cf: CameraFormat) -> ActiveFormat {
         width: cf.width(),
         height: cf.height(),
         fps: f64::from(cf.frame_rate()),
+        fps_estimated: true,
         fourcc: cf.format().to_string(),
     }
 }
@@ -339,16 +343,18 @@ fn control_descriptor(c: &CameraControl) -> Option<ControlDescriptor> {
             default,
         } => {
             if is_mode_control(c.control()) {
-                // Mode enum → tool-facing boolean (false = locked/manual).
+                // Mode enum → tool-facing boolean. Only auto (1) and
+                // continuous (2) mean `true`; locked (0) and custom (3) are
+                // `false`. Omit `default`: the current mode is the truth.
                 Some(ControlDescriptor {
                     id,
                     label,
                     value_type: ValueType::Bool,
                     range: None,
-                    default: Some(ControlValue::Bool(*default != 0)),
-                    auto_supported: writable && possible.iter().any(|v| *v != 0),
-                    manual_supported: writable && possible.contains(&0),
-                    current: Some(ControlValue::Bool(*value != 0)),
+                    default: None,
+                    auto_supported: writable && possible.iter().any(|v| matches!(*v, 1 | 2)),
+                    manual_supported: writable && possible.iter().any(|v| matches!(*v, 0 | 3)),
+                    current: Some(ControlValue::Bool(matches!(*value, 1 | 2))),
                 })
             } else {
                 let (min, max) = (
@@ -491,8 +497,10 @@ impl CameraBackend for NokhwaBackend {
     fn capabilities(&self, d: &CameraDescriptor) -> Result<Capabilities> {
         let key = Self::cache_key(d);
         if let Ok(cache) = self.caps_cache.lock() {
-            if let Some(caps) = cache.get(&key) {
-                return Ok(caps.clone());
+            if let Some((at, caps)) = cache.get(&key) {
+                if at.elapsed() < CAPS_TTL {
+                    return Ok(caps.clone());
+                }
             }
         }
         ensure_initialized()?;
@@ -527,7 +535,7 @@ impl CameraBackend for NokhwaBackend {
             controls,
         };
         if let Ok(mut cache) = self.caps_cache.lock() {
-            cache.insert(key, caps.clone());
+            cache.insert(key, (Instant::now(), caps.clone()));
         }
         Ok(caps)
     }
@@ -549,7 +557,7 @@ impl CameraBackend for NokhwaBackend {
                 controls: controls.iter().filter_map(control_descriptor).collect(),
             };
             if let Ok(mut cache) = self.caps_cache.lock() {
-                cache.insert(Self::cache_key(d), caps);
+                cache.insert(Self::cache_key(d), (Instant::now(), caps));
             }
         }
         Ok(Box::new(NokhwaSession {
@@ -917,6 +925,7 @@ impl CameraSession for NokhwaSession {
         #[cfg(target_os = "macos")]
         if let Some(fps) = avf::active_fps(&self.index) {
             active.fps = fps;
+            active.fps_estimated = false;
         }
         Ok(active)
     }
@@ -931,6 +940,20 @@ impl CameraSession for NokhwaSession {
     }
 
     fn set_control(&mut self, id: &str, value: ControlValue) -> Result<()> {
+        // Look the id up first so "this camera never had it" and "it exists but
+        // is read-only" get different, honest codes (plan §6).
+        let controls = self.controls()?;
+        let Some(desc) = controls.iter().find(|c| c.id == id) else {
+            return Err(Error::NotSupportedByCamera {
+                control: id.to_string(),
+                reason: "control not reported by this camera".into(),
+            });
+        };
+        if !desc.manual_supported && !desc.auto_supported {
+            return Err(Error::NotExposedByBackend {
+                feature: id.to_string(),
+            });
+        }
         #[cfg(target_os = "macos")]
         {
             avf::set_control(&self.index, id, &value)
@@ -1556,6 +1579,34 @@ mod tests {
             map_err(NokhwaError::ReadFrameError("timeout".into())),
             Error::GrabTimeout
         ));
+    }
+
+    #[test]
+    fn custom_exposure_mode_maps_to_false_and_has_no_default() {
+        let control = CameraControl::new(
+            KnownCameraControl::Exposure,
+            "exposure".into(),
+            ControlValueDescription::Enum {
+                value: 3,
+                possible: vec![0, 1, 2, 3],
+                default: 1,
+            },
+            vec![],
+            true,
+        );
+        let d = control_descriptor(&control).expect("exposure descriptor");
+        assert_eq!(d.id, "exposure_auto");
+        assert_eq!(d.current, Some(ControlValue::Bool(false)));
+        assert_eq!(d.default, None);
+        assert!(d.auto_supported);
+        assert!(d.manual_supported);
+    }
+
+    #[test]
+    fn advertised_fps_is_marked_estimated_until_verified() {
+        let active = active_from(fmt(1280, 720, 30, FrameFormat::YUYV));
+        assert!(active.fps_estimated);
+        assert_eq!(active.fps, 30.0);
     }
 
     fn fmt(w: u32, h: u32, fps: u32, fourcc: FrameFormat) -> CameraFormat {

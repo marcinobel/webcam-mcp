@@ -156,14 +156,19 @@ The hardware suites share the physical cameras, so run them serially.
   `stale_frame`, and backend hiccups keep the warm handle (marked unsettled) for the next
   capture; only unplug, TCC denial, or `device_busy` close it.
 - **macOS controls are reported by what the device really exposes**: mode controls map
-  to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = not locked —
-  continuous preferred, auto fallback; `false` = locked). Writable on the S600 class:
+  to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = auto or
+  continuous (1/2), `false` = locked or custom (0/3)). Writable on the S600 class:
   those three plus `focus_manual` (where the camera supports custom lens positions),
   `zoom_digital`, and `exposure_target_bias`. Read-only: `iso`, `lens_aperture`,
-  `exposure_face_driven`, `low_light_comp`, `distortion_correction`. Setting a control
-  the backend cannot write (including an unknown or read-only id) returns
-  `not_exposed_by_backend`; a control the camera reports but whose requested mode/lens
-  position it cannot do returns `not_supported_by_camera`. There is no silent emulation.
+  `exposure_face_driven`, `low_light_comp`, `distortion_correction`. An id the camera
+  never reports returns `not_supported_by_camera`; a reported but read-only control
+  returns `not_exposed_by_backend`; a mode/lens position the camera cannot do returns
+  `not_supported_by_camera`. There is no silent emulation.
+- **Capability and persisted-setting honesty**: `list_cameras` includes
+  `capabilities_error` when the probe fails, so empty `formats_top`/`controls_supported`
+  never silently mean "none". `open_camera`/`capture_photo` return `apply_errors` for
+  persisted controls the camera rejected at open, and `get_camera_settings` folds them
+  into `unsupported`. The capabilities cache is refreshed after 30 s.
 - **Format**: the session preset overrides `activeFormat` at commit, so the vendored
   backend applies the requested format *after* the stream starts — a requested
   640x480 or 1280x720 sticks. Selection scores aspect ratio first, then area (smallest
@@ -171,7 +176,8 @@ The hardware suites share the physical cameras, so run them serially.
   candidate within 10% aspect tolerance is rejected instead of silently replaced. An
   explicit `fps` is set exactly when the format's range supports it, and a FourCC that the
   device did not apply is an error. The reported `fps` is read from
-  `activeVideoMinFrameDuration`, so it reflects what the device is actually doing.
+  `activeVideoMinFrameDuration`, so it reflects what the device is actually doing;
+  `fps_estimated: true` marks a format-level rate when that duration could not be read.
 - **macOS permission**: the Camera prompt is attributed to the responsible process (the
   client app or terminal that launched the server). Denial surfaces as a structured
   `tcc_denied` tool error and the server stays alive. Reset with `tccutil reset Camera`.

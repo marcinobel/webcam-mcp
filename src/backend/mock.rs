@@ -117,6 +117,9 @@ pub struct MockSession {
     pub frame_size: Option<(u32, u32)>,
     /// Fail every `controls()` read with a backend error.
     pub fail_controls: bool,
+    /// Reject this control id on every write (simulates a persisted value the
+    /// camera no longer accepts when the session opens).
+    pub reject_control: Option<String>,
     /// Delay every `flush()` by this long (for deadline tests).
     pub flush_delay: Option<std::time::Duration>,
     pub closed: bool,
@@ -142,6 +145,7 @@ impl MockSession {
                 width: 64,
                 height: 48,
                 fps: 30.0,
+                fps_estimated: false,
                 fourcc: "YUY2".into(),
             },
             controls: standard_controls(),
@@ -150,6 +154,7 @@ impl MockSession {
             stale_by: None,
             frame_size: None,
             fail_controls: false,
+            reject_control: None,
             flush_delay: None,
             closed: false,
             control_writes: Vec::new(),
@@ -182,6 +187,12 @@ impl CameraSession for MockSession {
                 control: id.into(),
                 reason: "unknown control".into(),
             })?;
+        if !c.manual_supported && !c.auto_supported {
+            return Err(Error::NotExposedByBackend { feature: id.into() });
+        }
+        if self.reject_control.as_deref() == Some(id) {
+            return Err(Error::Backend("injected open rejection".into()));
+        }
         let type_ok = matches!(
             (&value, c.value_type),
             (ControlValue::Bool(_), ValueType::Bool)
@@ -278,6 +289,10 @@ pub struct MockBackend {
     /// Injected failure on every `open()` — e.g. `Error::TccDenied`,
     /// `Error::DeviceOffline` — for the §9 acceptance paths.
     pub fail_open_with: Option<Error>,
+    /// Injected failure on every `capabilities()` probe.
+    pub fail_capabilities_with: Option<Error>,
+    /// Reject this control id on every session opened after it is set.
+    pub reject_control_on_open: Arc<Mutex<Option<String>>>,
     /// Seed value for `MockSession::grab_failures_left` on every new session.
     pub grab_failures_on_open: usize,
     pub open_count: Arc<Mutex<usize>>,
@@ -305,6 +320,8 @@ impl MockBackend {
                 },
             ],
             fail_open_with: None,
+            fail_capabilities_with: None,
+            reject_control_on_open: Arc::new(Mutex::new(None)),
             grab_failures_on_open: 0,
             open_count: Arc::new(Mutex::new(0)),
             ledger: Arc::new(Mutex::new(MockLedger::default())),
@@ -328,6 +345,9 @@ impl CameraBackend for MockBackend {
     }
 
     fn capabilities(&self, _d: &CameraDescriptor) -> Result<Capabilities> {
+        if let Some(e) = &self.fail_capabilities_with {
+            return Err(e.clone());
+        }
         Ok(Capabilities {
             formats: standard_formats(),
             controls: standard_controls(),
@@ -351,13 +371,44 @@ impl CameraBackend for MockBackend {
                     width: f.width.unwrap_or(1920),
                     height: f.height.unwrap_or(1080),
                     fps: f.fps.unwrap_or(30.0),
+                    fps_estimated: false,
                     fourcc: f.fourcc.clone().unwrap_or_else(|| "YUY2".into()),
                 },
                 ..MockSession::new_small()
             };
         }
         session.grab_failures_left = self.grab_failures_on_open;
+        session.reject_control = self.reject_control_on_open.lock().unwrap().clone();
         session.ledger = Some(self.ledger.clone());
         Ok(Box::new(session))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_and_read_only_controls_have_distinct_codes() {
+        let mut s = MockSession::new_small();
+        s.controls.push(ControlDescriptor {
+            id: "iso".into(),
+            label: "ISO".into(),
+            value_type: ValueType::Int,
+            range: Some(Range {
+                min: 0.0,
+                max: 100.0,
+                step: None,
+            }),
+            default: None,
+            auto_supported: false,
+            manual_supported: false,
+            current: Some(ControlValue::Int(100)),
+        });
+
+        let unknown = s.set_control("nope", ControlValue::Bool(true)).unwrap_err();
+        assert_eq!(unknown.code(), "not_supported_by_camera");
+        let read_only = s.set_control("iso", ControlValue::Int(200)).unwrap_err();
+        assert_eq!(read_only.code(), "not_exposed_by_backend");
     }
 }

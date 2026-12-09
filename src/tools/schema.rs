@@ -87,6 +87,9 @@ pub struct CameraInfo {
     pub formats_top: Vec<FormatDescriptor>,
     /// Control ids the camera exposes — honest capability reporting (plan §6).
     pub controls_supported: Vec<String>,
+    /// Why the capability probe failed, when it did; empty lists then mean
+    /// "unknown", not "none" (plan §6).
+    pub capabilities_error: Option<String>,
     /// Identity/capability caveats, e.g. "no unique id; bound by name+index".
     pub notes: Option<String>,
 }
@@ -132,6 +135,8 @@ pub struct OpenCameraOutput {
     /// True when an already-open session was reused.
     pub warm: bool,
     pub controls_current: Vec<ControlDescriptor>,
+    /// Persisted profile controls rejected when the session was opened.
+    pub apply_errors: Vec<ControlRejection>,
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +228,8 @@ pub struct CapturePhotoOutput {
     pub actual_height: u32,
     pub fourcc: String,
     pub fps: f64,
+    /// True when `fps` is the advertised/format rate, not a verified duration.
+    pub fps_estimated: bool,
     /// Convergence time actually spent (small on warm captures).
     pub settle_ms_used: u64,
     /// Age of the delivered frame from its device PTS, when available.
@@ -233,6 +240,8 @@ pub struct CapturePhotoOutput {
     pub exposure_lock_reason: Option<String>,
     pub controls_applied: Vec<String>,
     pub controls_rejected: Vec<RejectedControl>,
+    /// Persisted profile controls rejected when the session was opened.
+    pub apply_errors: Vec<ControlRejection>,
     pub inline_width: u32,
     /// RFC 3339 UTC capture timestamp.
     pub timestamp: String,
@@ -416,6 +425,7 @@ mod tests {
             actual_height: 1080,
             fourcc: "MJPG".into(),
             fps: 30.0,
+            fps_estimated: false,
             settle_ms_used: 4500,
             frame_age_ms: Some(42),
             warm: false,
@@ -426,6 +436,7 @@ mod tests {
                 id: "zoom_digital".into(),
                 code: "not_supported_by_camera".into(),
             }],
+            apply_errors: Vec::new(),
             inline_width: 1280,
             timestamp: "2026-12-09T16:00:00Z".into(),
             source: "nokhwa-avf".into(),

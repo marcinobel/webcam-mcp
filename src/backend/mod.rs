@@ -159,6 +159,10 @@ pub struct ActiveFormat {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    /// True when `fps` is the advertised/format rate rather than a verified
+    /// device duration (plan §6: never present a guess as measured).
+    #[serde(default)]
+    pub fps_estimated: bool,
     pub fourcc: String,
 }
 

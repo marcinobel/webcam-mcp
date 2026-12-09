@@ -116,18 +116,20 @@ trait CameraSession: Send {                                     // !Sync enforce
 - `CameraDescriptor`: backend id, index, `unique_string: Option<String>`, human name.
 - `Capabilities` / `ControlDescriptor`: per-control `{id, label, value_type,
   range: {min, max, step}, default, auto_supported, manual_supported, current}` — straight
-  from `CameraControl`.
+  from `CameraControl`. Mode controls omit `default`; `current` is `true` only for auto (1)
+  and continuous (2), while locked (0) and custom (3) are `false`.
 - `ControlValue`: `enum { Bool(bool), Int(i64), Float(f64), Str(String) }` — schemars emits
   the tool input schema from it and the CLI parses `key=value` against the same type; it also
   determines which rejection codes can fire (`out_of_range` is meaningful only for numerics).
-- `Frame.timestamp`: nokhwa's `Buffer` exposes a media timestamp (`Duration` since stream
-  start), not a wall-clock instant; `Frame.timestamp` therefore stays `None` on macOS and
-  freshness uses `captured_at` (elapsed time + frame count).
+- `Frame.timestamp`: the vendored macOS bindings convert `Buffer::capture_timestamp()` to a
+  wall-clock instant, so `Frame.timestamp` is the device PTS and freshness is enforced
+  against it; `captured_at` remains the wrapper's decode time.
 - **One error enum** in `backend/mod.rs`, mapped to MCP errors in `server.rs`:
   `not_found` (unknown camera reference), `not_supported_by_camera`, `not_exposed_by_backend`,
   `out_of_range`, `invalid_param`, `device_offline`, `device_busy`, `grab_timeout`,
-  `tcc_denied`, `backend_error`. Every tool's rejections and failures use this single
-  vocabulary (§6).
+  `stale_frame`, `frame_format_mismatch`, `tcc_denied`, `backend_error`. Every tool's
+  rejections and failures use this single vocabulary (§6). An id the camera never reports is
+  `not_supported_by_camera`; a reported but read-only control is `not_exposed_by_backend`.
 - The nokhwa backend maps `KnownCameraControl` ⇄ tool-facing snake_case names
   (`brightness`, `contrast`, `saturation`, `sharpness`, `gain`, `exposure_auto`,
   `whitebalance_auto`, `focus_auto`, `focus_manual`, `zoom_digital`, …); exposure is the
@@ -203,9 +205,11 @@ the §5 resolution order. All rejections use the single error enum (§4).
 
 ### `list_cameras`
 → `{cameras: [{name, human_name, backend, unique_string, index, status, formats_top:
-[{w,h,fps,fourcc}], controls_supported: [ids], notes}]}` — `formats_top` = all supported
-formats sorted by pixel count descending (cap 8), produced in the descriptor→tool mapping, not
-per backend, so lists stay comparable across backends.
+[{w,h,fps,fourcc}], controls_supported: [ids], capabilities_error?, notes}]}` — `formats_top`
+= all supported formats sorted by pixel count descending (cap 8), produced in the
+descriptor→tool mapping, not per backend, so lists stay comparable across backends. When the
+capability probe fails, `capabilities_error` carries the reason and the empty lists mean
+"unknown", not "none". The probe cache is refreshed after 30 s.
 
 ### `open_camera(camera, format?, settle_ms?)`
 → `{name, actual_format, settle_ms_used, warm, controls_current}` — pre-warms a session
@@ -231,11 +235,13 @@ warmth; any effective focus/exposure/zoom/WB change forces a re-settle (§7).
 Result:
 - `ImageContent` (JPEG, downscaled to `max_inline_width`, q≈85) — what the model sees;
 - text block: `{camera, file_path, saved, actual_width, actual_height, fourcc, fps,
-  settle_ms_used, warm, exposure_locked, exposure_lock_reason, controls_applied: [ids],
-  controls_rejected: [{id, code}], inline_width, timestamp, source: "nokhwa-avf"}` —
-  **quality metadata** so the agent knows the provenance of what it sees (research gap #4).
-  `controls_rejected` codes come from the §4 enum. `file_path` is absolute when `save` is
-  true and `null` otherwise; see §12 privacy.
+  fps_estimated, settle_ms_used, warm, exposure_locked, exposure_lock_reason,
+  controls_applied: [ids], controls_rejected: [{id, code}], apply_errors: [{id, code,
+  message}], inline_width, timestamp, source: "nokhwa-avf"}` — **quality metadata** so the
+  agent knows the provenance of what it sees (research gap #4). `fps_estimated` is true when
+  the device duration could not be read; `apply_errors` are persisted controls rejected when
+  the session opened. `controls_rejected` codes come from the §4 enum. `file_path` is
+  absolute when `save` is true and `null` otherwise; see §12 privacy.
 
 ### `get_camera_settings(camera)`
 → `{name, status, active_format, controls: [ControlDescriptor], unsupported: [{requested_id,

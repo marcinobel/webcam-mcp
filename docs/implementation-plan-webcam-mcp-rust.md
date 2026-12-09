@@ -472,6 +472,17 @@ changed the design, plus one implementation limitation that remains:
   the previous format if the rebuild fails. `active_format()` reads the device, so responses state what actually runs; the
   reported `fps` comes from `activeVideoMinFrameDuration`, not the advertised range maximum.
 
+- **ObjC ownership and the macOS main run loop.** `nokhwa-bindings-macos` had no `Drop`
+  impls and stored the frame sender as a borrowed `Arc` pointer; AVFoundation autoreleased
+  internal references to the input/output into a nonexistent pool, and every closed session
+  waited for a main-run-loop turn that a stdio server never performs. The vendored crates
+  now release every `alloc`/`init`/`new` +1, keep a strong `Arc<Sender>` in the delegate
+  (dropped in `dealloc`), drain the serial delegate queue with a `dispatch_sync_f` barrier
+  before releasing it, and wrap the FFI entry points in autorelease pools. `src/main.rs`
+  pumps one non-blocking main-run-loop turn every 100 ms from the tokio root future. The
+  100-cycle open/format/close test keeps RSS flat (36 → 37 MB for the stdio server; see
+  `vendor/README.md` and `tests/mcp_stdio.rs`).
+
 - **Warm-path freshness is guaranteed within the configured budget (resolved).** The vendored
   capture queue is one slot, so `CameraSession::flush()` empties it with one raw read and the
   next `grab()` returns a newly delivered frame. The vendored bindings convert

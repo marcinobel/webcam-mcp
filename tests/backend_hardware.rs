@@ -352,3 +352,78 @@ fn unknown_and_read_only_controls_have_distinct_codes() {
 fn diagnostics() {
     println!("nokhwa_check() = {}", nokhwa::nokhwa_check());
 }
+
+/// Regression guard for Objective-C ownership (plan §2.4): every open,
+/// format change, and close must release its session, input, output,
+/// delegate, and dispatch queue. Leaking one frame buffer per cycle would
+/// already exceed the bound below.
+#[test]
+#[ignore]
+fn repeated_open_format_close_cycles_do_not_grow_rss() {
+    let backend = NokhwaBackend::new();
+    let cameras = backend.list().expect("enumerate");
+    let cam = cameras
+        .iter()
+        .find(|c| c.human_name.to_lowercase().contains("s600"))
+        .expect("S600 present");
+
+    let rss_mb = || -> u64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            / 1024
+    };
+
+    let small = FormatRequest {
+        width: Some(640),
+        height: Some(480),
+        fps: None,
+        fourcc: None,
+    };
+    let large = FormatRequest {
+        width: Some(1280),
+        height: Some(720),
+        fps: None,
+        fourcc: None,
+    };
+
+    let cycle = |open_with: &FormatRequest, change_to: &FormatRequest| {
+        let mut session = backend.open(cam, Some(open_with)).expect("open");
+        let changed = session.set_format(change_to).expect("set format");
+        let frame = session.grab().expect("grab");
+        assert_eq!(
+            (frame.width, frame.height),
+            (changed.width, changed.height),
+            "frame does not match the active format"
+        );
+        session.close().ok();
+    };
+
+    // Warm up one-time allocations (class registration, AVFoundation
+    // framework caches) before taking the baseline.
+    for _ in 0..5 {
+        cycle(&small, &large);
+    }
+    let before = rss_mb();
+    for i in 0..100 {
+        if i % 2 == 0 {
+            cycle(&small, &large);
+        } else {
+            cycle(&large, &small);
+        }
+        if (i + 1) % 20 == 0 {
+            println!("cycle {}: RSS {} MB", i + 1, rss_mb());
+        }
+    }
+    let after = rss_mb();
+    println!("100 open/format/grab/close cycles: RSS {before} MB -> {after} MB");
+    assert!(
+        after < before + 50,
+        "RSS grew {before} -> {after} MB over 100 cycles (ObjC object leak?)"
+    );
+}

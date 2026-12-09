@@ -59,6 +59,12 @@ pub enum Error {
     /// macOS TCC camera permission denied for the responsible process (plan §8).
     #[error("macOS camera permission (TCC) denied for this process")]
     TccDenied,
+    /// Startup enumeration is still waiting for the permission prompt/answer.
+    #[error("camera permission/enumeration is still pending")]
+    TccPending,
+    /// Another process holds this config directory's advisory lock.
+    #[error("config directory is in use by another process: {0}")]
+    ConfigInUse(String),
     /// Anything else, with context. Never let a raw backend error escape unlabelled.
     #[error("backend error: {0}")]
     Backend(String),
@@ -79,6 +85,8 @@ impl Error {
             Error::StaleFrame => "stale_frame",
             Error::FrameFormatMismatch { .. } => "frame_format_mismatch",
             Error::TccDenied => "tcc_denied",
+            Error::TccPending => "tcc_pending",
+            Error::ConfigInUse(_) => "config_in_use",
             Error::Backend(_) => "backend_error",
         }
     }

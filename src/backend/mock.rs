@@ -291,6 +291,14 @@ pub struct MockBackend {
     pub fail_open_with: Option<Error>,
     /// Injected failure on every `capabilities()` probe.
     pub fail_capabilities_with: Option<Error>,
+    /// Injected failure on every `list()` call (mutable so a test can grant
+    /// permission/replug later).
+    pub fail_list_with: Arc<Mutex<Option<Error>>>,
+    /// When set, `list()` returns this set instead of the built-in cameras
+    /// (mutable for unplug/replug tests).
+    pub descriptors_override: Arc<Mutex<Option<Vec<CameraDescriptor>>>>,
+    /// Delay every `list()` call (startup `ensure_ready` tests).
+    pub list_delay: Option<std::time::Duration>,
     /// Reject this control id on every session opened after it is set.
     pub reject_control_on_open: Arc<Mutex<Option<String>>>,
     /// Seed value for `MockSession::grab_failures_left` on every new session.
@@ -321,6 +329,9 @@ impl MockBackend {
             ],
             fail_open_with: None,
             fail_capabilities_with: None,
+            fail_list_with: Arc::new(Mutex::new(None)),
+            descriptors_override: Arc::new(Mutex::new(None)),
+            list_delay: None,
             reject_control_on_open: Arc::new(Mutex::new(None)),
             grab_failures_on_open: 0,
             open_count: Arc::new(Mutex::new(0)),
@@ -341,6 +352,15 @@ impl CameraBackend for MockBackend {
     }
 
     fn list(&self) -> Result<Vec<CameraDescriptor>> {
+        if let Some(delay) = self.list_delay {
+            std::thread::sleep(delay);
+        }
+        if let Some(e) = self.fail_list_with.lock().unwrap().clone() {
+            return Err(e);
+        }
+        if let Some(override_list) = self.descriptors_override.lock().unwrap().clone() {
+            return Ok(override_list);
+        }
         Ok(self.descriptors.clone())
     }
 

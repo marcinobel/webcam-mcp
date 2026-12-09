@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use webcam_mcp::backend::nokhwa::NokhwaBackend;
 use webcam_mcp::backend::{ControlValue, FormatRequest, ValueType};
+use webcam_mcp::config_lock::ConfigLock;
 use webcam_mcp::imageio::CaptureDir;
 use webcam_mcp::pipeline::{self, CaptureRequest, SettleConfig};
 use webcam_mcp::registry::{Registry, RegistryConfig};
@@ -80,6 +81,32 @@ fn init_tracing() {
         .try_init();
 }
 
+/// AVFoundation delivers capture-session teardown to the main run loop, and a
+/// stdio server never runs one by itself: every closed session (with its CMIO
+/// graph) would stay alive. The `#[tokio::main]` root future is polled on the
+/// main thread, so a timer branch can process pending run-loop sources there
+/// without moving the runtime off the main thread.
+#[cfg(target_os = "macos")]
+mod main_run_loop {
+    use std::os::raw::c_void;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> isize;
+    }
+
+    pub fn pump() {
+        unsafe {
+            let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 1);
+        }
+    }
+}
+
 fn parse_format(s: &str) -> Result<FormatRequest, String> {
     let (dims, fps) = match s.split_once('@') {
         Some((d, f)) => (
@@ -132,9 +159,11 @@ fn parse_control_value(text: &str, ty: ValueType) -> Result<ControlValue, String
 struct App {
     registry: Arc<Registry>,
     captures: CaptureDir,
+    _lock: ConfigLock,
 }
 
 async fn build_app(config_dir: PathBuf) -> Result<App, Box<dyn std::error::Error>> {
+    let lock = ConfigLock::acquire(&config_dir)?;
     let backend = Arc::new(NokhwaBackend::new());
     let registry = Arc::new(Registry::new(
         backend,
@@ -142,7 +171,34 @@ async fn build_app(config_dir: PathBuf) -> Result<App, Box<dyn std::error::Error
     ));
     registry.refresh().await?;
     let captures = CaptureDir::new(config_dir.join("captures"))?;
-    Ok(App { registry, captures })
+    Ok(App {
+        registry,
+        captures,
+        _lock: lock,
+    })
+}
+
+/// Serve immediately: tools answer `tcc_pending` until the background
+/// enumeration finishes, so the MCP handshake never waits on the TCC prompt.
+async fn build_serving_app(config_dir: PathBuf) -> Result<App, Box<dyn std::error::Error>> {
+    let lock = ConfigLock::acquire(&config_dir)?;
+    let backend = Arc::new(NokhwaBackend::new());
+    let registry = Arc::new(Registry::new(
+        backend,
+        RegistryConfig::with_config_dir(config_dir.clone()),
+    ));
+    let captures = CaptureDir::new(config_dir.join("captures"))?;
+    let refresh = registry.clone();
+    tokio::spawn(async move {
+        if let Err(e) = refresh.refresh().await {
+            tracing::error!(error = %e, "startup camera enumeration failed; serving errors until retry");
+        }
+    });
+    Ok(App {
+        registry,
+        captures,
+        _lock: lock,
+    })
 }
 
 fn backend_source() -> &'static str {
@@ -340,7 +396,24 @@ async fn main() {
     let cli = Cli::parse();
     let config_dir = cli.config_dir.clone().unwrap_or_else(default_config_dir);
 
-    if let Err(e) = run(cli, config_dir).await {
+    #[cfg(target_os = "macos")]
+    let result = {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tokio::select! {
+            result = run(cli, config_dir) => result,
+            _ = async {
+                loop {
+                    tick.tick().await;
+                    main_run_loop::pump();
+                }
+            } => unreachable!("the run-loop pump never completes"),
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let result = run(cli, config_dir).await;
+
+    if let Err(e) = result {
         eprintln!("webcam-mcp: {e}");
         std::process::exit(1);
     }
@@ -349,7 +422,7 @@ async fn main() {
 async fn run(cli: Cli, config_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
-            let app = build_app(config_dir).await?;
+            let app = build_serving_app(config_dir).await?;
             server::serve_stdio(
                 app.registry,
                 Arc::new(app.captures),

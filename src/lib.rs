@@ -5,6 +5,7 @@
 //! `profiles`, `server`, and `tools` build on it.
 
 pub mod backend;
+pub mod config_lock;
 pub mod imageio;
 pub mod pipeline;
 pub mod profiles;

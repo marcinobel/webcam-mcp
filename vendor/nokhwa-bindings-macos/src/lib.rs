@@ -110,6 +110,12 @@ mod internal {
 
             pub fn dispatch_release(object: NSObject);
 
+            pub fn dispatch_sync_f(
+                queue: NSObject,
+                context: *mut std::os::raw::c_void,
+                work: extern "C" fn(*mut std::os::raw::c_void),
+            );
+
             pub fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVImageBufferRef;
 
             pub fn CVPixelBufferLockBaseAddress(
@@ -346,6 +352,16 @@ mod internal {
         }
     }
 
+    /// Release a +1 reference obtained from `alloc`/`init`, `new`, or
+    /// `str_to_nsstr`.
+    fn ns_release(obj: *mut Object) {
+        if !obj.is_null() {
+            unsafe {
+                let _: () = msg_send![obj, release];
+            }
+        }
+    }
+
     fn nsstr_to_str<'a>(nsstr: *mut Object) -> Cow<'a, str> {
         // Patched by webcam-mcp: a disconnected device can hand back nil
         // (activeFormat / mediaType); CStr::from_ptr(null) is UB.
@@ -358,6 +374,21 @@ mod internal {
         }
         let data = unsafe { CStr::from_ptr(utf8) };
         data.to_string_lossy()
+    }
+
+    fn ns_error_message(err: *mut Object) -> String {
+        if err.is_null() {
+            return "no NSError".to_string();
+        }
+        let domain: *mut Object = unsafe { msg_send![err, domain] };
+        let code: i64 = unsafe { msg_send![err, code] };
+        let description: *mut Object = unsafe { msg_send![err, localizedDescription] };
+        format!(
+            "{} ({}): {}",
+            nsstr_to_str(domain),
+            code,
+            nsstr_to_str(description)
+        )
     }
 
     fn vec_to_ns_arr<T: Into<*mut Object>>(data: Vec<T>) -> *mut Object {
@@ -499,26 +530,38 @@ mod internal {
                     }
                 };
 
-                // oooooh scarey unsafe
-                // AAAAAAAAAAAAAAAAAAAAAAAAA
-                // https://c.tenor.com/0e_zWtFLOzQAAAAC/needy-streamer-overload-needy-girl-overdose.gif
+                // Patched by webcam-mcp: the delegate owns one strong `Arc`
+                // (taken in `AVCaptureVideoCallback::new`, released in
+                // `dealloc`), so borrow it here instead of rebuilding an
+                // `Arc` from a borrowed pointer and forgetting it.
                 let bufferlck_cv: *const c_void = unsafe { msg_send![this, bufferPtr] };
-                let buffer_sndr = unsafe {
-                    let ptr = bufferlck_cv.cast::<Sender<(Vec<u8>, FrameFormat, Option<Duration>)>>();
-                    Arc::from_raw(ptr)
-                };
-                // Patched by webcam-mcp: non-blocking send. The channel is
-                // bounded (nokhwa avfoundation.rs); dropping the frame when the
-                // consumer is idle bounds memory and never blocks the delegate
-                // queue (which stop_stream would otherwise wait on).
-                if buffer_sndr
-                    .try_send((buffer_as_vec, FrameFormat::GRAY, capture_ts))
-                    .is_err()
-                {
-                    std::mem::forget(buffer_sndr);
+                if bufferlck_cv.is_null() {
                     return;
                 }
-                std::mem::forget(buffer_sndr);
+                let buffer_sndr = unsafe {
+                    &*(bufferlck_cv.cast::<Sender<(Vec<u8>, FrameFormat, Option<Duration>)>>())
+                };
+                // Non-blocking send. The channel is bounded (nokhwa
+                // avfoundation.rs); dropping the frame when the consumer is
+                // idle bounds memory and never blocks the delegate queue
+                // (which stop_stream would otherwise wait on).
+                let _ = buffer_sndr.try_send((buffer_as_vec, FrameFormat::GRAY, capture_ts));
+            }
+
+            // Patched by webcam-mcp: the strong sender reference stored in
+            // `_arcmutptr` is released when the delegate itself is deallocated,
+            // which is exactly when no capture callback can run any more.
+            extern "C" fn capture_dealloc(this: &mut Object, _: Sel) {
+                unsafe {
+                    let sender_ptr: *const c_void = *this.get_ivar("_arcmutptr");
+                    if !sender_ptr.is_null() {
+                        drop(Arc::from_raw(sender_ptr.cast::<
+                            Sender<(Vec<u8>, FrameFormat, Option<Duration>)>,
+                        >()));
+                        this.set_ivar("_arcmutptr", std::ptr::null::<c_void>());
+                    }
+                    let _: () = msg_send![super(this, class!(NSObject)), dealloc];
+                }
             }
 
             #[allow(non_snake_case)]
@@ -556,6 +599,10 @@ mod internal {
                     capture_drop_callback
                         as extern "C" fn(&mut Object, Sel, *mut Object, *mut Object, *mut Object),
                 );
+                decl.add_method(
+                    sel!(dealloc),
+                    capture_dealloc as extern "C" fn(&mut Object, Sel),
+                );
 
                 decl.add_protocol(
                     Protocol::get("AVCaptureVideoDataOutputSampleBufferDelegate").unwrap(),
@@ -591,14 +638,20 @@ mod internal {
 
     // fuck it, use deprecated APIs
     pub fn query_avfoundation() -> Result<Vec<CameraInfo>, NokhwaError> {
-        Ok(AVCaptureDeviceDiscoverySession::new(vec![
-            AVCaptureDeviceType::UltraWide,
-            AVCaptureDeviceType::WideAngle,
-            AVCaptureDeviceType::Telephoto,
-            AVCaptureDeviceType::TrueDepth,
-            AVCaptureDeviceType::External,
-        ])?
-        .devices())
+        // The discovery session, the device array, and every string read by
+        // `devices` are autoreleased; blocking worker threads have no pool.
+        unsafe {
+            objc::rc::autoreleasepool(|| {
+                Ok(AVCaptureDeviceDiscoverySession::new(vec![
+                    AVCaptureDeviceType::UltraWide,
+                    AVCaptureDeviceType::WideAngle,
+                    AVCaptureDeviceType::Telephoto,
+                    AVCaptureDeviceType::TrueDepth,
+                    AVCaptureDeviceType::External,
+                ])?
+                .devices())
+            })
+        }
     }
 
     pub fn get_raw_device_info(index: CameraIndex, device: *mut Object) -> CameraInfo {
@@ -765,10 +818,9 @@ mod internal {
             let cls = &CALLBACK_CLASS as &Class;
             let delegate: *mut Object = unsafe { msg_send![cls, alloc] };
             let delegate: *mut Object = unsafe { msg_send![delegate, init] };
-            let buffer_as_ptr = {
-                let arc_raw = Arc::as_ptr(buffer);
-                arc_raw.cast::<c_void>()
-            };
+            // The delegate keeps the sender alive for as long as it exists;
+            // `capture_dealloc` drops this reference.
+            let buffer_as_ptr = Arc::into_raw(Arc::clone(buffer)).cast::<c_void>();
             unsafe {
                 let _: () = msg_send![delegate, SetBufferPtr: buffer_as_ptr];
             }
@@ -791,6 +843,32 @@ mod internal {
         pub fn queue(&self) -> &NSObject {
             &self.queue
         }
+
+        /// Block until every callback already queued on the delegate queue has
+        /// finished. Call after detaching the delegate and stopping the
+        /// session, before releasing the delegate, so no capture callback can
+        /// run against freed memory.
+        pub fn wait_until_idle(&self) {
+            extern "C" fn noop(_: *mut std::os::raw::c_void) {}
+            unsafe {
+                core_media::dispatch_sync_f(
+                    NSObject(self.queue.0),
+                    std::ptr::null_mut(),
+                    noop,
+                );
+            }
+        }
+    }
+
+    impl Drop for AVCaptureVideoCallback {
+        fn drop(&mut self) {
+            unsafe {
+                // The delegate was allocated with `alloc`/`init` (+1).
+                let _: () = msg_send![self.delegate, release];
+                // `dispatch_queue_create` also returns +1.
+                core_media::dispatch_release(NSObject(self.queue.0));
+            }
+        }
     }
 
     create_boilerplate_impl! {
@@ -798,6 +876,26 @@ mod internal {
         [pub AVCaptureDeviceDiscoverySession],
         [pub AVCaptureDeviceInput],
         [pub AVCaptureSession]
+    }
+
+    impl Drop for AVCaptureDeviceInput {
+        fn drop(&mut self) {
+            // `initWithDevice:error:` returns a +1 object.
+            unsafe {
+                let _: () = msg_send![self.inner, release];
+            }
+        }
+    }
+
+    impl Drop for AVCaptureSession {
+        fn drop(&mut self) {
+            // `alloc`/`init` returns a +1 object. A session that is still
+            // running must be stopped before release (it is a no-op otherwise).
+            unsafe {
+                let _: () = msg_send![self.inner, stopRunning];
+                let _: () = msg_send![self.inner, release];
+            }
+        }
     }
 
     impl AVFrameRateRange {
@@ -871,7 +969,13 @@ mod internal {
 
     impl AVCaptureDeviceDiscoverySession {
         pub fn new(device_types: Vec<AVCaptureDeviceType>) -> Result<Self, NokhwaError> {
-            let device_types = vec_to_ns_arr(device_types);
+            // The type constants are +1 `NSString`s; the array retains them,
+            // so drop our own references right after building it.
+            let type_objects: Vec<*mut Object> = device_types.into_iter().map(Into::into).collect();
+            let device_types = vec_to_ns_arr(type_objects.clone());
+            for ty in &type_objects {
+                ns_release(*ty);
+            }
             let position = 0 as NSInteger;
 
             let media_type_video = unsafe { AVMediaTypeVideo.clone() }.0;
@@ -925,6 +1029,17 @@ mod internal {
         }
     }
 
+    impl Drop for AVCaptureDevice {
+        fn drop(&mut self) {
+            // Release a still-held configuration lock before dropping the +1
+            // reference taken in `from_id`.
+            self.unlock();
+            unsafe {
+                let _: () = msg_send![self.inner, release];
+            }
+        }
+    }
+
     impl AVCaptureDevice {
         pub fn new(index: &CameraIndex) -> Result<Self, NokhwaError> {
             match &index {
@@ -947,26 +1062,37 @@ mod internal {
         }
 
         pub fn from_id(id: &str, index_hint: Option<CameraIndex>) -> Result<Self, NokhwaError> {
-            let nsstr_id = str_to_nsstr(id);
-            let avfoundation_capture_cls = class!(AVCaptureDevice);
-            let capture: *mut Object =
-                unsafe { msg_send![avfoundation_capture_cls, deviceWithUniqueID: nsstr_id] };
-            if capture.is_null() {
-                return Err(NokhwaError::OpenDeviceError(
-                    id.to_string(),
-                    "Device is null".to_string(),
-                ));
-            }
-            let camera_info = get_raw_device_info(
-                index_hint.unwrap_or_else(|| CameraIndex::String(id.to_string())),
-                capture,
-            );
+            // `deviceWithUniqueID:` and the info strings are autoreleased;
+            // blocking worker threads have no pool of their own.
+            unsafe {
+                objc::rc::autoreleasepool(|| {
+                    let nsstr_id = str_to_nsstr(id);
+                    let avfoundation_capture_cls = class!(AVCaptureDevice);
+                    let capture: *mut Object = msg_send![
+                        avfoundation_capture_cls,
+                        deviceWithUniqueID: nsstr_id
+                    ];
+                    ns_release(nsstr_id);
+                    if capture.is_null() {
+                        return Err(NokhwaError::OpenDeviceError(
+                            id.to_string(),
+                            "Device is null".to_string(),
+                        ));
+                    }
+                    // Take ownership so the device outlives the pool below.
+                    let _: *mut Object = msg_send![capture, retain];
+                    let camera_info = get_raw_device_info(
+                        index_hint.unwrap_or_else(|| CameraIndex::String(id.to_string())),
+                        capture,
+                    );
 
-            Ok(AVCaptureDevice {
-                inner: capture,
-                device: camera_info,
-                locked: false,
-            })
+                    Ok(AVCaptureDevice {
+                        inner: capture,
+                        device: camera_info,
+                        locked: false,
+                    })
+                })
+            }
         }
 
         pub fn info(&self) -> &CameraInfo {
@@ -980,21 +1106,29 @@ mod internal {
         }
 
         pub fn supported_formats(&self) -> Result<Vec<CameraFormat>, NokhwaError> {
-            Ok(self
-                .supported_formats_raw()?
-                .iter()
-                .flat_map(|av_fmt| {
-                    let resolution = av_fmt.resolution;
-                    av_fmt.fps_list.iter().map(move |fps_f64| {
-                        let fps = *fps_f64 as u32;
+            // `formats` and each format's frame-rate range array are
+            // autoreleased; drain them on this thread before returning.
+            unsafe {
+                objc::rc::autoreleasepool(|| {
+                    Ok(self
+                        .supported_formats_raw()?
+                        .iter()
+                        .flat_map(|av_fmt| {
+                            let resolution = av_fmt.resolution;
+                            av_fmt.fps_list.iter().map(move |fps_f64| {
+                                let fps = *fps_f64 as u32;
 
-                        let resolution =
-                            Resolution::new(resolution.width as u32, resolution.height as u32); // FIXME: what the fuck?
-                        CameraFormat::new(resolution, av_fmt.fourcc, fps)
-                    })
+                                let resolution = Resolution::new(
+                                    resolution.width as u32,
+                                    resolution.height as u32,
+                                ); // FIXME: what the fuck?
+                                CameraFormat::new(resolution, av_fmt.fourcc, fps)
+                            })
+                        })
+                        .filter(|x| x.frame_rate() != 0)
+                        .collect())
                 })
-                .filter(|x| x.frame_rate() != 0)
-                .collect())
+            }
         }
 
         pub fn already_in_use(&self) -> bool {
@@ -1021,13 +1155,18 @@ mod internal {
                     error: "Already in use".to_string(),
                 });
             }
-            let err_ptr: *mut c_void = std::ptr::null_mut();
-            let accepted: BOOL = unsafe { msg_send![self.inner, lockForConfiguration: err_ptr] };
+            let mut err: *mut Object = std::ptr::null_mut();
+            let accepted: BOOL = unsafe {
+                msg_send![
+                    self.inner,
+                    lockForConfiguration:&mut err as *mut *mut Object
+                ]
+            };
             if accepted != YES {
                 return Err(NokhwaError::SetPropertyError {
                     property: "lockForConfiguration".to_string(),
                     value: "Locked".to_string(),
-                    error: "Lock Rejected".to_string(),
+                    error: ns_error_message(err),
                 });
             }
             // Patched by webcam-mcp: record the lock so `unlock` (and Drop)
@@ -1053,6 +1192,12 @@ mod internal {
         }
 
         fn set_all_locked(&mut self, descriptor: CameraFormat) -> Result<(), NokhwaError> {
+            // `formats` and each `videoSupportedFrameRateRanges` array are
+            // autoreleased; drain them on this thread before returning.
+            unsafe { objc::rc::autoreleasepool(|| self.set_all_locked_pooled(descriptor)) }
+        }
+
+        fn set_all_locked_pooled(&mut self, descriptor: CameraFormat) -> Result<(), NokhwaError> {
             let format_list = try_ns_arr_to_vec::<AVCaptureDeviceFormat, NokhwaError>(unsafe {
                 msg_send![self.inner, formats]
             })?;
@@ -1134,6 +1279,7 @@ mod internal {
             let activefmtkey = str_to_nsstr("activeFormat");
             let _: () =
                 unsafe { msg_send![self.inner, setValue:selected_format forKey:activefmtkey] };
+            ns_release(activefmtkey);
 
             // Patched by webcam-mcp: use the range's exact endpoint values
             // when the request is at an endpoint (cameras report rates such as
@@ -1168,6 +1314,10 @@ mod internal {
             let _: () = unsafe {
                 msg_send![self.inner, setValue:duration_value forKey:active_video_max_frame_duration]
             };
+            ns_release(min_frame_duration_key);
+            ns_release(max_frame_duration_key);
+            ns_release(active_video_min_frame_duration);
+            ns_release(active_video_max_frame_duration);
             Ok(())
         }
 
@@ -2350,6 +2500,11 @@ mod internal {
         }
 
         pub fn active_format(&self) -> Result<CameraFormat, NokhwaError> {
+            // `videoSupportedFrameRateRanges` is autoreleased.
+            unsafe { objc::rc::autoreleasepool(|| self.active_format_pooled()) }
+        }
+
+        fn active_format_pooled(&self) -> Result<CameraFormat, NokhwaError> {
             let af: *mut Object = unsafe { msg_send![self.inner, activeFormat] };
             // Patched by webcam-mcp: a disconnected device returns nil.
             if af.is_null() {
@@ -2387,16 +2542,31 @@ mod internal {
 
     impl AVCaptureDeviceInput {
         pub fn new(capture_device: &AVCaptureDevice) -> Result<Self, NokhwaError> {
+            // The NSError and its strings are autoreleased.
+            unsafe { objc::rc::autoreleasepool(|| Self::new_pooled(capture_device)) }
+        }
+
+        fn new_pooled(capture_device: &AVCaptureDevice) -> Result<Self, NokhwaError> {
             let cls = class!(AVCaptureDeviceInput);
-            let err_ptr: *mut c_void = std::ptr::null_mut();
+            let mut err: *mut Object = std::ptr::null_mut();
             let capture_input: *mut Object = unsafe {
                 let allocated: *mut Object = msg_send![cls, alloc];
-                msg_send![allocated, initWithDevice:capture_device.inner() error:err_ptr]
+                msg_send![
+                    allocated,
+                    initWithDevice:capture_device.inner()
+                    error:&mut err as *mut *mut Object
+                ]
             };
-            if !err_ptr.is_null() {
+            if capture_input.is_null() || !err.is_null() {
+                // `init` is documented to release a failed allocation, but a
+                // non-nil error with a non-nil input would otherwise leak it.
+                ns_release(capture_input);
                 return Err(NokhwaError::InitializeError {
                     backend: ApiBackend::AVFoundation,
-                    error: "Failed to create input".to_string(),
+                    error: format!(
+                        "Failed to create input: {}",
+                        ns_error_message(err)
+                    ),
                 });
             }
 
@@ -2426,7 +2596,25 @@ mod internal {
             Ok(())
         }
 
+        /// Detach the sample-buffer delegate before teardown. The output
+        /// releases the delegate and the queue here, so no callback can enter
+        /// while the session is being stopped.
+        pub fn remove_delegate(&self) {
+            unsafe {
+                let _: () = msg_send![
+                    self.inner,
+                    setSampleBufferDelegate: nil
+                    queue: std::ptr::null_mut::<c_void>()
+                ];
+            }
+        }
+
         pub fn set_frame_format(&self, format: FrameFormat) -> Result<(), NokhwaError> {
+            // The video-settings dictionary is autoreleased.
+            unsafe { objc::rc::autoreleasepool(|| self.set_frame_format_pooled(format)) }
+        }
+
+        fn set_frame_format_pooled(&self, format: FrameFormat) -> Result<(), NokhwaError> {
             let cmpixelfmt = match format {
                 FrameFormat::YUYV => kCMPixelFormat_422YpCbCr8_yuvs,
                 FrameFormat::MJPEG => kCMVideoCodecType_JPEG,
@@ -2460,6 +2648,15 @@ mod internal {
             let inner: *mut Object = unsafe { msg_send![cls, new] };
 
             AVCaptureVideoDataOutput { inner }
+        }
+    }
+
+    impl Drop for AVCaptureVideoDataOutput {
+        fn drop(&mut self) {
+            // `[cls new]` returns a +1 object.
+            unsafe {
+                let _: () = msg_send![self.inner, release];
+            }
         }
     }
 
@@ -2532,6 +2729,15 @@ mod internal {
                 return Err(NokhwaError::OpenStreamError(
                     "Cannot run AVCaptureSession".to_string(),
                 ));
+            }
+            // `startRunning` is synchronous: if it did not become running (or
+            // the session is interrupted), the stream did not start.
+            if !self.is_running() || self.is_interrupted() {
+                return Err(NokhwaError::OpenStreamError(format!(
+                    "session did not start (running={}, interrupted={})",
+                    self.is_running(),
+                    self.is_interrupted()
+                )));
             }
             Ok(())
         }

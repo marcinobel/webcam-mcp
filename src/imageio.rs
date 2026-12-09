@@ -62,8 +62,10 @@ pub struct CaptureDir {
 }
 
 impl CaptureDir {
+    /// Does not touch the filesystem: a read-only config dir must still allow
+    /// `list_cameras` and settings reads (plan §2.5). The directory is created
+    /// on the first `save: true`.
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
-        std::fs::create_dir_all(&root)?;
         Ok(Self { root })
     }
 
@@ -163,6 +165,17 @@ mod tests {
         let f = frame(640, 480);
         let (_, w) = encode_jpeg_inline(&f, 1280).unwrap();
         assert_eq!(w, 640);
+    }
+
+    #[test]
+    fn capture_dir_is_created_lazily_on_first_save() {
+        let dir = temp_dir("lazy");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cd = CaptureDir::new(dir.clone()).unwrap();
+        assert!(!dir.exists(), "constructing CaptureDir must not touch disk");
+        let p = cd.write_png(&frame(8, 8), "lazy").unwrap();
+        assert!(p.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

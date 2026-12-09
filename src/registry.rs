@@ -21,8 +21,8 @@ use crate::profiles::{Profile, Profiles};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
-use tokio::sync::Mutex as AsyncMutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
 #[derive(Debug, Clone)]
 pub struct RegistryConfig {
@@ -32,6 +32,8 @@ pub struct RegistryConfig {
     pub warm_cap: usize,
     /// Global in-flight capture cap (plan §5: 4).
     pub max_in_flight: usize,
+    /// Minimum interval between automatic recovery refreshes (plan §2.2: 1 s).
+    pub refresh_throttle: Duration,
 }
 
 impl RegistryConfig {
@@ -40,6 +42,7 @@ impl RegistryConfig {
             config_dir,
             warm_cap: 4,
             max_in_flight: 4,
+            refresh_throttle: Duration::from_secs(1),
         }
     }
 }
@@ -158,6 +161,13 @@ struct State {
     tcc_denied: bool,
 }
 
+#[derive(Clone, Debug)]
+enum ReadyState {
+    Pending,
+    Ready,
+    Failed(Error),
+}
+
 pub struct Registry {
     backend: Arc<dyn CameraBackend>,
     cfg: RegistryConfig,
@@ -167,17 +177,28 @@ pub struct Registry {
     profiles: AsyncMutex<Profiles>,
     /// Serializes `profiles.json` writes (which run in `spawn_blocking`).
     persist_lock: AsyncMutex<()>,
+    /// Serializes full refreshes and publishes readiness to tools.
+    refresh_lock: AsyncMutex<()>,
+    ready_tx: watch::Sender<ReadyState>,
+    ready_rx: watch::Receiver<ReadyState>,
+    /// Last full-refresh attempt, for the automatic recovery throttle.
+    last_refresh: StdMutex<Instant>,
 }
 
 impl Registry {
     pub fn new(backend: Arc<dyn CameraBackend>, cfg: RegistryConfig) -> Self {
         let profiles = Profiles::load(&cfg.config_dir);
+        let (ready_tx, ready_rx) = watch::channel(ReadyState::Pending);
         Self {
             backend,
             cfg,
             state: Arc::new(StdMutex::new(State::default())),
             profiles: AsyncMutex::new(profiles),
             persist_lock: AsyncMutex::new(()),
+            refresh_lock: AsyncMutex::new(()),
+            ready_tx,
+            ready_rx,
+            last_refresh: StdMutex::new(Instant::now()),
         }
     }
 
@@ -187,9 +208,67 @@ impl Registry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Wait until startup enumeration finishes. A timeout returns
+    /// `tcc_pending` while the background refresh keeps running; a non-TCC
+    /// failure returns its error. TCC denial is Ready — tools then answer
+    /// `tcc_denied` from the registry state.
+    pub async fn ensure_ready(&self, timeout: Duration) -> Result<()> {
+        let mut rx = self.ready_rx.clone();
+        loop {
+            match rx.borrow().clone() {
+                ReadyState::Ready => return Ok(()),
+                ReadyState::Failed(e) => return Err(e),
+                ReadyState::Pending => {}
+            }
+            match tokio::time::timeout(timeout, rx.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err(Error::Backend("registry refresh task stopped".into())),
+                Err(_) => return Err(Error::TccPending),
+            }
+        }
+    }
+
     /// Enumerate the backend and reconcile with persisted profiles.
     /// Call once at startup (and on explicit refresh).
     pub async fn refresh(&self) -> Result<()> {
+        *self
+            .last_refresh
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+        let _guard = self.refresh_lock.lock().await;
+        let result = self.refresh_inner().await;
+        let state = match &result {
+            Ok(()) => ReadyState::Ready,
+            Err(e) => ReadyState::Failed(e.clone()),
+        };
+        self.ready_tx.send_replace(state);
+        result
+    }
+
+    /// Recovery refresh for a replug or permission grant, at most once per
+    /// `refresh_throttle`. Returns true when a refresh actually ran and
+    /// succeeded.
+    pub async fn refresh_throttled(&self) -> bool {
+        {
+            let mut last = self
+                .last_refresh
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.elapsed() < self.cfg.refresh_throttle {
+                return false;
+            }
+            *last = Instant::now();
+        }
+        match self.refresh().await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, "recovery refresh failed");
+                false
+            }
+        }
+    }
+
+    async fn refresh_inner(&self) -> Result<()> {
         let backend = self.backend.clone();
         let enumerated = tokio::task::spawn_blocking(move || backend.list())
             .await
@@ -359,7 +438,34 @@ impl Registry {
 
     /// Resolution order (plan §5): registry name → unique string →
     /// unambiguous human-name substring → index (unstable).
+    ///
+    /// An offline camera, a global TCC denial, or an unknown name triggers at
+    /// most one throttled recovery refresh before the result is final (plan
+    /// §2.2: replug/permission grant recovers without a restart).
     pub async fn resolve(&self, reference: &str) -> Result<CameraSummary> {
+        match self.resolve_once(reference) {
+            Ok(s) => {
+                if s.status != CameraStatus::Offline {
+                    return Ok(s);
+                }
+                if self.refresh_throttled().await {
+                    self.resolve_once(reference)
+                } else {
+                    Ok(s)
+                }
+            }
+            Err(e) if matches!(e, Error::TccDenied | Error::NotFound(_)) => {
+                if self.refresh_throttled().await {
+                    self.resolve_once(reference)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn resolve_once(&self, reference: &str) -> Result<CameraSummary> {
         let state = self.state();
         let entry = self.resolve_locked(&state, reference)?;
         Ok(Self::summary(&state, entry))
@@ -594,10 +700,15 @@ impl Registry {
             match value_result {
                 Ok((value, _)) => Ok((value, warm)),
                 Err(e) => {
-                    if matches!(e, Error::DeviceOffline(_) | Error::TccDenied) {
+                    if matches!(e, Error::DeviceOffline(_)) {
                         if let Some(c) = state.cameras.iter_mut().find(|c| c.name == entry.name) {
                             c.present = false;
                         }
+                    }
+                    if matches!(e, Error::TccDenied) {
+                        // Permission is global: keep the camera entries and let
+                        // a later refresh clear the flag when access is granted.
+                        state.tcc_denied = true;
                     }
                     Err(e)
                 }
@@ -1028,6 +1139,7 @@ mod tests {
             config_dir: temp_dir("cap"),
             warm_cap: 4,
             max_in_flight: 1,
+            refresh_throttle: Duration::ZERO,
         };
         let reg = Registry::new(backend, cfg);
         reg.refresh().await.unwrap();
@@ -1240,6 +1352,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ensure_ready_times_out_then_recovers() {
+        let mut backend = MockBackend::new();
+        backend.list_delay = Some(Duration::from_millis(200));
+        let backend = Arc::new(backend);
+        let reg = Arc::new(Registry::new(
+            backend,
+            RegistryConfig::with_config_dir(temp_dir("ready-late")),
+        ));
+        let refresh = reg.clone();
+        tokio::spawn(async move {
+            let _ = refresh.refresh().await;
+        });
+
+        let err = reg
+            .ensure_ready(Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "tcc_pending");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        reg.ensure_ready(Duration::from_millis(100))
+            .await
+            .expect("a later grant/enumeration recovers without restart");
+    }
+
+    #[tokio::test]
+    async fn non_tcc_enumeration_failure_leaves_the_registry_usable() {
+        let backend = MockBackend::new();
+        *backend.fail_list_with.lock().unwrap() = Some(Error::Backend("enumeration failed".into()));
+        let backend = Arc::new(backend);
+        let reg = Registry::new(
+            backend,
+            RegistryConfig::with_config_dir(temp_dir("ready-fail")),
+        );
+        let err = reg.refresh().await.unwrap_err();
+        assert_eq!(err.code(), "backend_error");
+        let err = reg
+            .ensure_ready(Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "backend_error");
+        assert!(reg.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn permission_denial_then_grant_recovers() {
+        let backend = Arc::new(MockBackend::new());
+        *backend.fail_list_with.lock().unwrap() = Some(Error::TccDenied);
+        let mut cfg = RegistryConfig::with_config_dir(temp_dir("tcc-recover"));
+        cfg.refresh_throttle = Duration::ZERO;
+        let reg = Registry::new(backend.clone(), cfg);
+
+        reg.refresh().await.unwrap();
+        assert!(reg.tcc_denied().await);
+        assert!(reg.list().await.is_empty());
+
+        *backend.fail_list_with.lock().unwrap() = None;
+        reg.refresh().await.unwrap();
+        assert!(!reg.tcc_denied().await, "a grant must clear the denial");
+        assert!(!reg.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replug_recovers_through_resolve() {
+        let backend = Arc::new(MockBackend::new());
+        let mut cfg = RegistryConfig::with_config_dir(temp_dir("replug"));
+        cfg.refresh_throttle = Duration::ZERO;
+        let reg = Registry::new(backend.clone(), cfg);
+        reg.refresh().await.unwrap();
+        let name = "emeet-smartcam-s600";
+        assert_ne!(
+            reg.resolve(name).await.unwrap().status,
+            CameraStatus::Offline
+        );
+
+        *backend.descriptors_override.lock().unwrap() = Some(Vec::new());
+        reg.refresh_throttled().await;
+        assert_eq!(
+            reg.resolve(name).await.unwrap().status,
+            CameraStatus::Offline
+        );
+
+        *backend.descriptors_override.lock().unwrap() = None;
+        assert_ne!(
+            reg.resolve(name).await.unwrap().status,
+            CameraStatus::Offline,
+            "resolve must refresh an offline camera and see the replug"
+        );
+    }
+
+    #[tokio::test]
     async fn transient_grab_timeout_keeps_the_session() {
         let (reg, backend) = registry("transient").await;
         let err = reg
@@ -1331,6 +1533,7 @@ mod tests {
             config_dir: temp_dir("evict"),
             warm_cap: 1,
             max_in_flight: 4,
+            refresh_throttle: Duration::ZERO,
         };
         let reg = Registry::new(backend.clone(), cfg);
         reg.refresh().await.unwrap();

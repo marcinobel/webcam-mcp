@@ -15,6 +15,17 @@ Two crates are vendored with minimal, documented patches. Both are Apache-2.0
 - `frame()`/`frame_raw()` use `recv_timeout(2 s)`; a timeout maps to
   `ReadFrameError("timeout")`.
 - `Camera` stops its stream on `Drop` (best effort, no panic).
+- `open_stream` and `stop_stream` run inside an `objc::rc::autoreleasepool`
+  (`objc` is a macOS-only dependency). AVFoundation autoreleases internal
+  references to the session, input, and output; blocking worker threads have
+  no pool, so without this the input/output outlive the session.
+- `stop_stream` tears down whatever exists instead of returning early when
+  `is_stream_open()` is false (an interrupted or already-stopped session can
+  still have an attached input/output and queued callbacks): detach the
+  delegate, `stopRunning`, remove output/input under
+  `beginConfiguration`/`commitConfiguration`, drain the delegate queue, then
+  clear the fields. `open_stream` does the same on its post-start format
+  failure path.
 
 Why: the AVFoundation backend copies every frame into a `Vec` and queues it; the
 queue is only drained by `Camera::frame()`. A warm session that is idle (the
@@ -30,6 +41,11 @@ The proven recipe (`capture.swift`) sets `activeFormat` while the session is
 running. The unbounded `recv()` also meant an unplugged or stalled camera could
 block a capture task forever; the pipeline owns retry/deadline policy, so the
 read itself must time out.
+
+The teardown order and the pool are not cosmetic: measured over 100
+open/close cycles, RSS stayed flat (36 → 37 MB) only with both in place.
+Without the pool the input and output survive every close (~1.3 MB/cycle);
+without the main run loop (below) every session survives.
 
 ## `nokhwa-bindings-macos` 0.2.4
 
@@ -47,6 +63,31 @@ read itself must time out.
 - `nsstr_to_str` and `active_format` return an error/empty string instead of
   dereferencing nil when the device is disconnected.
 - `Camera::drop` (above) relies on `unlock()` actually releasing the lock.
+- ObjC ownership is explicit: `AVCaptureSession`, `AVCaptureDeviceInput`, and
+  `AVCaptureVideoDataOutput` release their `alloc`/`init`/`new` +1 in `Drop`
+  (the session stops `Running` first); `AVCaptureDevice::from_id` retains the
+  autoreleased `deviceWithUniqueID:` result and `Drop` unlocks and releases
+  it; `AVCaptureVideoCallback` releases the delegate and
+  `dispatch_release`s the queue.
+- The callback delegate stores one strong `Arc<Sender>` in its `_arcmutptr`
+  ivar (`Arc::into_raw(Arc::clone(...))`), borrows it in the sample-buffer
+  callback, and drops it in `dealloc`. No per-frame `Arc::from_raw` +
+  `mem::forget`.
+- `remove_delegate()` sends `setSampleBufferDelegate:nil queue:NULL`;
+  `wait_until_idle()` posts a no-op through `dispatch_sync_f` on the serial
+  delegate queue so no in-flight callback can outlive the delegate.
+- `autoreleasepool` wraps `query_avfoundation`, `from_id`,
+  `supported_formats`, `set_all_locked`, `active_format`,
+  `AVCaptureDeviceInput::new`, and `set_frame_format`; the `str_to_nsstr` +1
+  strings used as KVC keys and device-type constants are released explicitly.
+
+Why: `AVCaptureDeviceInput`/`AVCaptureVideoDataOutput` autorelease internal
+references when attached to a session. On a blocking thread with no pool they
+never deallocated, so every open/close leaked an input, an output, and the
+output's pixel-buffer pool (measured ~1.3 MB per cycle; pure Swift reproduces
+the same lifetime). `AVCaptureSession` is different: its teardown is delivered
+to the main run loop, which a stdio server must pump itself (see
+`src/main.rs::main_run_loop`). With both fixes the 100-cycle RSS test is flat.
 
 Why: upstream kept scanning after a dimension match, so a later format could
 be paired with an earlier format's range; it also ignored the FourCC and set
@@ -62,6 +103,17 @@ Upstream never set the `locked` flag, so `unlock()` was a no-op: the device
 stayed locked for the process lifetime, and a second `set_all` could not take
 the lock. A disconnected device hands back nil objects; `CStr::from_ptr(null)`
 is UB, and an abort inside an Objective-C callback is not recoverable.
+
+## macOS main run loop
+
+`AVCaptureSession` finishes its teardown on the main run loop. A stdio MCP
+server has no AppKit run loop, so `src/main.rs` pumps one non-blocking turn
+(`CFRunLoopRunInMode`) every 100 ms from the tokio root future, which
+`#[tokio::main]` polls on the main thread. Without it every closed session
+stays alive; with it, sessions deallocate within one turn. This is also why
+the leak tests measure the spawned `serve` binary rather than the test
+process: libtest runs tests on worker threads, which cannot pump the main
+run loop.
 
 ## Removing the patch
 

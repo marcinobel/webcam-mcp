@@ -25,7 +25,8 @@ use nokhwa::utils::{
 };
 use nokhwa::{nokhwa_check, nokhwa_initialize, query, Camera, NokhwaError};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Preferred pixel formats for requests (order matters: cheapest decode first).
@@ -90,29 +91,49 @@ impl Default for NokhwaBackend {
 /// access and wait for the callback. A headless launch with no prompt surface
 /// times out → `tcc_denied` (plan §8).
 fn ensure_initialized() -> Result<()> {
-    static STATE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-    let state = STATE.get_or_init(|| {
-        if nokhwa_check() {
-            return Ok(());
-        }
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let tx = Mutex::new(tx);
-        nokhwa_initialize(move |granted| {
-            if let Ok(tx) = tx.lock() {
-                let _ = tx.send(granted);
-            }
-        });
-        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err("camera permission denied".to_string()),
-            Err(_) => Err("camera permission request timed out".to_string()),
+    // Cache success only: a denial or timeout must be retryable without a
+    // process restart (plan §2.1/§2.2). The lock prevents duplicate prompts.
+    static AUTHORIZED: AtomicBool = AtomicBool::new(false);
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    if AUTHORIZED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if nokhwa_check() {
+        AUTHORIZED.store(true, Ordering::Release);
+        return Ok(());
+    }
+
+    let _guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if AUTHORIZED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if nokhwa_check() {
+        AUTHORIZED.store(true, Ordering::Release);
+        return Ok(());
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let tx = Mutex::new(tx);
+    nokhwa_initialize(move |granted| {
+        if let Ok(tx) = tx.lock() {
+            let _ = tx.send(granted);
         }
     });
-    match state {
-        Ok(()) => Ok(()),
-        Err(msg) => {
-            tracing::warn!(reason = %msg, "camera permission unavailable");
+    match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(true) => {
+            AUTHORIZED.store(true, Ordering::Release);
+            Ok(())
+        }
+        Ok(false) => {
+            tracing::warn!("camera permission denied");
             Err(Error::TccDenied)
+        }
+        Err(_) => {
+            tracing::warn!("camera permission request timed out; retryable");
+            Err(Error::TccPending)
         }
     }
 }

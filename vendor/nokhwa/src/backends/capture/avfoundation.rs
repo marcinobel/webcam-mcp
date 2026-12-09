@@ -245,46 +245,18 @@ impl CaptureBackendTrait for AVFoundationCaptureDevice {
     }
 
     fn open_stream(&mut self) -> Result<(), NokhwaError> {
-        let input = AVCaptureDeviceInput::new(&self.device)?;
-        let session = AVCaptureSession::new();
-        session.begin_configuration();
-        session.add_input(&input)?;
-
-        let bufname = &self.buffer_name;
-        let videocallback = AVCaptureVideoCallback::new(bufname, &self.fbufsnd)?;
-        let output = AVCaptureVideoDataOutput::new();
-        output.add_delegate(&videocallback)?;
-        output.set_frame_format(self.camera_format().format())?;
-        session.add_output(&output)?;
-        session.commit_configuration();
-        session.start()?;
-
-        // Patched by webcam-mcp: the session's default preset overrides the
-        // device format on commit (and the old pre-commit refresh here threw
-        // away the requested format). The proven recipe — see capture.swift —
-        // is to set `activeFormat` after the session is running.
-        if let Err(e) = self.device.set_all(self.format) {
-            session.stop();
-            return Err(e);
-        }
-
-        self.dev_input = Some(input);
-        self.session = Some(session);
-        self.data_collect = Some(videocallback);
-        self.data_out = Some(output);
-        Ok(())
+        // AVFoundation autoreleases internal references to the input, output,
+        // and session while they are attached. Blocking worker threads have
+        // no autorelease pool, so those references would never be released
+        // (the input/output survive the session).
+        objc::rc::autoreleasepool(|| self.open_stream_pooled())
     }
 
     fn is_stream_open(&self) -> bool {
-        if self.session.is_some()
-            && self.data_out.is_some()
-            && self.data_collect.is_some()
-            && self.dev_input.is_some()
-        {
-            return true;
-        }
+        // Patched by webcam-mcp: the populated-session shortcut hid an
+        // interrupted/stopped session. Interruption must force a reopen.
         match &self.session {
-            Some(session) => (!session.is_interrupted()) && session.is_running(),
+            Some(session) => !session.is_interrupted() && session.is_running(),
             None => false,
         }
     }
@@ -328,43 +300,81 @@ impl CaptureBackendTrait for AVFoundationCaptureDevice {
     }
 
     fn stop_stream(&mut self) -> Result<(), NokhwaError> {
-        if !self.is_stream_open() {
-            return Ok(());
+        // The removals and `stopRunning` autorelease internal references;
+        // drain them on this thread before the wrappers are dropped.
+        objc::rc::autoreleasepool(|| self.stop_stream_pooled())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+impl AVFoundationCaptureDevice {
+    fn open_stream_pooled(&mut self) -> Result<(), NokhwaError> {
+        let input = AVCaptureDeviceInput::new(&self.device)?;
+        let session = AVCaptureSession::new();
+        session.begin_configuration();
+        session.add_input(&input)?;
+
+        let bufname = &self.buffer_name;
+        let videocallback = AVCaptureVideoCallback::new(bufname, &self.fbufsnd)?;
+        let output = AVCaptureVideoDataOutput::new();
+        output.add_delegate(&videocallback)?;
+        output.set_frame_format(self.camera_format().format())?;
+        session.add_output(&output)?;
+        session.commit_configuration();
+        session.start()?;
+
+        // Patched by webcam-mcp: the session's default preset overrides the
+        // device format on commit (and the old pre-commit refresh here threw
+        // away the requested format). The proven recipe — see capture.swift —
+        // is to set `activeFormat` after the session is running.
+        if let Err(e) = self.device.set_all(self.format) {
+            // Detach and drain before the locals drop: a callback may already
+            // be queued on the delegate queue.
+            output.remove_delegate();
+            session.stop();
+            videocallback.wait_until_idle();
+            return Err(e);
         }
 
-        let session = match &self.session {
-            Some(session) => session,
-            None => {
-                return Err(NokhwaError::GetPropertyError {
-                    property: "AVCaptureSession".to_string(),
-                    error: "Doesnt Exist".to_string(),
-                })
-            }
-        };
+        self.dev_input = Some(input);
+        self.session = Some(session);
+        self.data_collect = Some(videocallback);
+        self.data_out = Some(output);
+        Ok(())
+    }
 
-        let output = match &self.data_out {
-            Some(output) => output,
-            None => {
-                return Err(NokhwaError::GetPropertyError {
-                    property: "AVCaptureVideoDataOutput".to_string(),
-                    error: "Doesnt Exist".to_string(),
-                })
-            }
-        };
-
-        let input = match &self.dev_input {
-            Some(input) => input,
-            None => {
-                return Err(NokhwaError::GetPropertyError {
-                    property: "AVCaptureDeviceInput".to_string(),
-                    error: "Doesnt Exist".to_string(),
-                })
-            }
-        };
-
-        session.remove_output(output);
-        session.remove_input(input);
-        session.stop();
+    fn stop_stream_pooled(&mut self) -> Result<(), NokhwaError> {
+        // Patched by webcam-mcp: tear down whatever exists. `is_stream_open`
+        // is false for an interrupted or already-stopped session, but the
+        // input/output can still be attached and callbacks can still be
+        // queued, so an early return would leak them.
+        if let Some(output) = &self.data_out {
+            // Detach first: the output releases the delegate and its queue,
+            // and no new capture callbacks can be enqueued.
+            output.remove_delegate();
+        }
+        if let Some(session) = &self.session {
+            // Apple's order: stop the pipeline, then reconfigure it without
+            // the input/output. Removing the last input while running leaves
+            // the CMIO graph registered on some macOS versions.
+            session.stop();
+        }
+        if let (Some(session), Some(output)) = (&self.session, &self.data_out) {
+            session.begin_configuration();
+            session.remove_output(output);
+        }
+        if let (Some(session), Some(input)) = (&self.session, &self.dev_input) {
+            session.remove_input(input);
+        }
+        if let Some(session) = &self.session {
+            session.commit_configuration();
+        }
+        if let Some(callback) = &self.data_collect {
+            // Wait for callbacks that were already queued before the delegate
+            // is released below.
+            callback.wait_until_idle();
+        }
 
         self.frame_buffer_receiver.try_iter();
         self.dev_input = None;
@@ -376,7 +386,6 @@ impl CaptureBackendTrait for AVFoundationCaptureDevice {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Drop for AVFoundationCaptureDevice {
     fn drop(&mut self) {
         if self.stop_stream().is_err() {}

@@ -202,3 +202,8 @@ optional = true
 [dependencies.wgpu]
 version = "27"
 optional = true
+
+# Patched by webcam-mcp: the AVFoundation backend needs an autorelease pool
+# around session setup/teardown on blocking worker threads.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"

@@ -345,3 +345,47 @@ fn warm_session_idle_memory_is_bounded() {
         "idle warm session grew {before} -> {after} MB (unbounded queue?)"
     );
 }
+
+/// Regression guard for capture-session teardown: AVFoundation finishes the
+/// teardown on the main run loop, which the server must pump. Without the
+/// pump, every closed session (and its CMIO graph) stays alive.
+#[test]
+#[ignore]
+fn closed_sessions_do_not_accumulate() {
+    let mut client = McpClient::spawn("teardown-rss");
+    client.init();
+    let pid = client.child.id();
+    let rss_mb = || -> u64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            / 1024
+    };
+
+    for _ in 0..5 {
+        client.call("open_camera", json!({"camera": S600_A, "settle_ms": 0}));
+        client.call("close_camera", json!({"camera": S600_A}));
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let before = rss_mb();
+    for i in 0..100 {
+        client.call("open_camera", json!({"camera": S600_A, "settle_ms": 0}));
+        client.call("close_camera", json!({"camera": S600_A}));
+        if i % 20 == 0 {
+            println!("cycle {}: {} MB", i, rss_mb());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let after = rss_mb();
+    println!("100 open/close cycles: RSS {before} MB -> {after} MB");
+    assert!(
+        after < before + 30,
+        "RSS grew {before} -> {after} MB over 100 open/close cycles"
+    );
+}

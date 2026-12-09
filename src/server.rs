@@ -46,6 +46,14 @@ impl WebcamServer {
             source: source.into(),
         }
     }
+
+    /// Startup enumeration may still be running (TCC prompt). Tools answer
+    /// `tcc_pending` instead of blocking the MCP handshake.
+    async fn ensure_ready(&self) -> crate::backend::Result<()> {
+        self.registry
+            .ensure_ready(std::time::Duration::from_secs(2))
+            .await
+    }
 }
 
 fn schema_arc<T: schemars::JsonSchema>() -> Arc<serde_json::Map<String, serde_json::Value>> {
@@ -116,6 +124,11 @@ impl WebcamServer {
         output_schema = schema_arc::<ListCamerasOutput>()
     )]
     async fn list_cameras(&self, Parameters(_args): Parameters<ListCamerasArgs>) -> CallToolResult {
+        if let Err(e) = self.ensure_ready().await {
+            return tool_error(&e);
+        }
+        // Replug / permission grant recovery, at most once per second.
+        let _ = self.registry.refresh_throttled().await;
         if self.registry.tcc_denied().await {
             return tool_error(&Error::TccDenied);
         }
@@ -170,6 +183,9 @@ impl WebcamServer {
     )]
     async fn open_camera(&self, Parameters(args): Parameters<OpenCameraArgs>) -> CallToolResult {
         if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        if let Err(e) = self.ensure_ready().await {
             return tool_error(&e);
         }
         let summary = match self.registry.resolve(&args.camera).await {
@@ -229,6 +245,9 @@ impl WebcamServer {
         Parameters(args): Parameters<CapturePhotoArgs>,
     ) -> CallToolResult {
         if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        if let Err(e) = self.ensure_ready().await {
             return tool_error(&e);
         }
         let summary = match self.registry.resolve(&args.camera).await {
@@ -361,6 +380,9 @@ impl WebcamServer {
         &self,
         Parameters(args): Parameters<GetCameraSettingsArgs>,
     ) -> CallToolResult {
+        if let Err(e) = self.ensure_ready().await {
+            return tool_error(&e);
+        }
         let summary = match self.registry.resolve(&args.camera).await {
             Ok(s) => s,
             Err(e) => return tool_error(&e),
@@ -427,6 +449,9 @@ impl WebcamServer {
         if let Err(e) = args.validate() {
             return tool_error(&e);
         }
+        if let Err(e) = self.ensure_ready().await {
+            return tool_error(&e);
+        }
         let summary = match self.registry.resolve(&args.camera).await {
             Ok(s) => s,
             Err(e) => return tool_error(&e),
@@ -457,6 +482,9 @@ impl WebcamServer {
         output_schema = schema_arc::<CloseCameraOutput>()
     )]
     async fn close_camera(&self, Parameters(args): Parameters<CloseCameraArgs>) -> CallToolResult {
+        if let Err(e) = self.ensure_ready().await {
+            return tool_error(&e);
+        }
         let summary = match self.registry.resolve(&args.camera).await {
             Ok(s) => s,
             Err(e) => return tool_error(&e),

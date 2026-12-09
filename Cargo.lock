@@ -1035,6 +1035,7 @@ dependencies = [
  "nokhwa-bindings-macos",
  "nokhwa-bindings-windows",
  "nokhwa-core",
+ "objc",
  "paste",
  "thiserror",
 ]
@@ -1834,6 +1835,7 @@ dependencies = [
  "clap",
  "directories",
  "image",
+ "libc",
  "nokhwa",
  "nokhwa-bindings-macos",
  "objc",

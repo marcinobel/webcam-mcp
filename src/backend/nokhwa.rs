@@ -937,6 +937,11 @@ impl CameraSession for NokhwaSession {
         })
     }
 
+    fn flush(&mut self) -> Result<()> {
+        // Raw read: discard the queued frame without paying for RGB conversion.
+        self.cam()?.frame_raw().map(|_| ()).map_err(map_err)
+    }
+
     fn close(&mut self) -> Result<()> {
         if let Some(mut camera) = self.camera.take() {
             if let Err(e) = camera.stop_stream() {

@@ -123,6 +123,15 @@ fn grab_with_retries(
     }
 }
 
+/// Discard queued frames before the shot. A timeout is not fatal here: the
+/// grab that follows retries under the same deadline.
+fn flush_queued(session: &mut dyn CameraSession) -> Result<()> {
+    match session.flush() {
+        Ok(()) | Err(Error::GrabTimeout) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// True when the device currently reports exposure locked. `exposure_auto` is
 /// the tool-facing boolean (`false` = locked); `None` when the camera does not
 /// expose it or the read fails.
@@ -220,12 +229,10 @@ pub fn run_capture(
             exposure_locked = exposure_locked_now(session).unwrap_or(false);
         }
         let deadline = Instant::now() + cfg.grab_budget;
-        // Freshness without PTS: flush the queued frame, wait one frame
-        // interval plus a margin, flush again (frames queued during the wait),
-        // then keep the next frame — at most one frame interval old.
-        grab_with_retries(session, cfg, deadline)?;
-        std::thread::sleep(Duration::from_millis(50));
-        grab_with_retries(session, cfg, deadline)?;
+        // Freshness without PTS: `flush` discards whatever accumulated while
+        // the session was idle, so the grab below returns a newly delivered
+        // frame.
+        flush_queued(session)?;
         let frame = grab_with_retries(session, cfg, deadline)?;
         settle_ms_used = t0.elapsed().as_millis() as u64;
         frame
@@ -246,7 +253,7 @@ pub fn run_capture(
             exposure_locked = exposure_locked_now(session).unwrap_or(false);
         }
         let deadline = Instant::now() + cfg.grab_budget;
-        grab_with_retries(session, cfg, deadline)?;
+        flush_queued(session)?;
         let frame = grab_with_retries(session, cfg, deadline)?;
         settle_ms_used = t0.elapsed().as_millis() as u64;
         frame

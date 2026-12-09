@@ -259,5 +259,10 @@ pub trait CameraSession: Send {
     /// Blocking grab. The pipeline (plan §7) owns retry/deadline policy around
     /// this call; implementations may do minimal per-call retries.
     fn grab(&mut self) -> Result<Frame>;
+    /// Discard queued frames without converting them, so the next `grab`
+    /// returns a newly delivered frame. Default: one grab.
+    fn flush(&mut self) -> Result<()> {
+        self.grab().map(|_| ())
+    }
     fn close(&mut self) -> Result<()>;
 }

@@ -115,8 +115,8 @@ webcam-mcp --config-dir /tmp/wmcp cameras    # isolated profiles/captures
 - **Cold vs warm**: a cold capture converges for `settle_ms` (default 4500 ms), locks
   exposure, waits `lock_delay_ms` (1000 ms), then grabs — expect 5–7 s end-to-end.
   Warm captures (open **and settled**, format unchanged, no effective focus/exposure/
-  zoom/WB change) skip convergence: `settle_ms_used` covers only the frame flush
-  (~50 ms plus one to three frame intervals). Pre-warm with `open_camera`. A settings
+  zoom/WB change) skip convergence: `settle_ms_used` covers only a raw queue flush plus
+  one converted grab (typically ~75 ms at 1080p). Pre-warm with `open_camera`. A settings
   read opens the stream but does not converge it, so the next capture is cold; changing
   a settle-affecting control also invalidates warmth, while resending its current value
   does not.

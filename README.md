@@ -1,7 +1,10 @@
 # webcam-mcp
 
-Swift / AVFoundation control + capture layer for UVC webcams on macOS.
-Tested device: **EMEEP SmartCam S600** (USB, 4K@30). Built 2026-12-09.
+Swift / AVFoundation control + capture layer for UVC webcams on macOS,
+plus a Rust MCP server (`src/`) that wraps the same proven recipe for agents.
+Tested device: **EMEET SmartCam S600** (USB, 4K@30). Built 2026-12-09.
+
+→ Rust MCP server: see [Rust MCP server](#rust-mcp-server) at the bottom.
 
 ## Files
 
@@ -40,4 +43,82 @@ Tested device: **EMEEP SmartCam S600** (USB, 4K@30). Built 2026-12-09.
 
 ## MCP status
 
-No MCP installed (decision 2026-12-09: kmizu/mcp-web-cam and alternatives rejected — ffmpeg-bound control surface, no true macOS UVC access). If an MCP server is wanted later, wrap `capture.swift`'s device logic: multi-camera support is just a loop over `DiscoverySession.devices`.
+No third-party MCP installed (decision 2026-12-09: kmizu/mcp-web-cam and alternatives
+rejected — ffmpeg-bound control surface, no true macOS UVC access). Instead, this repo
+now ships its own Rust MCP server wrapping `capture.swift`'s device logic — see below.
+
+## Rust MCP server
+
+`src/` implements the same capture recipe as a Rust MCP server with stable multi-camera
+identity, warm sessions, and honest control reporting. Design of record:
+`docs/implementation-plan-webcam-mcp-rust.md`. The Swift scripts remain the
+research/proof layer.
+
+### Build
+
+```bash
+cargo build --release
+# binary: target/release/webcam-mcp
+```
+
+### Register (stdio)
+
+Qwen Code:
+
+```bash
+qwen mcp add webcam /abs/path/to/webcam-mcp/target/release/webcam-mcp
+```
+
+Claude Desktop / any stdio MCP client:
+
+```json
+{
+  "mcpServers": {
+    "webcam": { "command": "/abs/path/to/webcam-mcp/target/release/webcam-mcp" }
+  }
+}
+```
+
+MCP Inspector (manual testing):
+
+```bash
+npx @modelcontextprotocol/inspector target/release/webcam-mcp
+```
+
+### Tools
+
+| Tool | Purpose |
+|---|---|
+| `list_cameras` | Registry names, identity, status, top formats, exposed controls |
+| `open_camera` | Pre-warm a session (format + settle) without capturing |
+| `capture_photo` | Capture with format/control overrides → inline JPEG + full-res PNG + metadata |
+| `get_camera_settings` | Active format + full control state |
+| `set_camera_settings` | Apply controls — honest rejections from one error vocabulary |
+| `close_camera` | Close a warm session (idempotent) |
+
+Every tool declares an `outputSchema` and returns `structuredContent` with a mirrored
+text block; `capture_photo` additionally returns the inline image.
+
+### CLI
+
+```bash
+webcam-mcp                                   # stdio MCP server (same as `webcam-mcp serve`)
+webcam-mcp cameras
+webcam-mcp capture s600 --format 1920x1080 --out /tmp/s600.png
+webcam-mcp controls s600
+webcam-mcp set s600 brightness=70
+```
+
+### Behavior notes
+
+- **Cold vs warm**: a cold capture converges for `settle_ms` (default 4500 ms), locks
+  exposure, waits `lock_delay_ms` (1000 ms), then grabs — expect 6–9 s end-to-end.
+  Warm captures (session open, format unchanged) skip convergence and finish in ~1–2 s.
+  Pre-warm with `open_camera`.
+- **macOS permission**: the Camera prompt is attributed to the responsible process (the
+  client app or terminal that launched the server). Denial surfaces as a structured
+  `tcc_denied` tool error and the server stays alive. Reset with `tccutil reset Camera`.
+- **Config**: profiles and captures live under
+  `~/Library/Application Support/webcam-mcp/` (`profiles.json`, `captures/`).
+- **Privacy**: captured imagery goes to the MCP client and its model provider, and is
+  saved to the captures dir by default (`save: false` opts out). No telemetry.

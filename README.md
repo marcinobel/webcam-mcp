@@ -149,6 +149,8 @@ The hardware suites share the physical cameras, so run them serially.
   invalidates warmth; resending its current value does not. The one-slot queue is emptied
   before every grab, and the device PTS is checked: a frame older than `max_frame_age`
   (500 ms) is retried, then rejected as `stale_frame`; `capture_photo` reports `frame_age_ms`.
+  The grab budget is one absolute deadline covering the flush and the grab, so a slow flush
+  cannot silently buy a second budget. A failed control read is an error, not "unlocked".
 - **macOS controls are reported by what the device really exposes**: mode controls map
   to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = not locked —
   continuous preferred, auto fallback; `false` = locked). Writable on the S600 class:

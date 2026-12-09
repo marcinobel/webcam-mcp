@@ -279,11 +279,12 @@ start, +4.5 s exposure lock, +5.5 s grab).
 3. **Post-lock delay**: wait `lock_delay_ms` (default **1000 ms**) so AE settles into the lock
    before the shot — the proven recipe leaves ~1 s between lock and grab.
 4. **Grab**: up to 3 attempts (initial + 2 retries) on empty/stale buffer. The timeout is a
-   **cooperative deadline**
-   checked between retry attempts inside the blocking task (~5 s remaining budget): a single
-   stuck `frame()` call is not cancellable (`spawn_blocking` tasks cannot be aborted), so worst
-   case overshoots by one frame read — covered by the §10 unplug test, and reported as
-   `grab_timeout` rather than pretended to be hard.
+   **cooperative deadline** checked before the flush, after the flush, and before every grab
+   inside the blocking task (~5 s remaining budget): a slow flush consumes the same budget
+   instead of buying a second one. A single stuck `frame()` call is not cancellable
+   (`spawn_blocking` tasks cannot be aborted), so worst case overshoots by one frame read —
+   covered by the §10 unplug test, and reported as `grab_timeout` rather than pretended to be
+   hard.
 
 **Warm path** (session **settled**, format unchanged, no effective focus/exposure/zoom/WB
 control change): skip the step-1 discard loop and keep the existing exposure lock. The

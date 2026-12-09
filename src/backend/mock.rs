@@ -115,6 +115,10 @@ pub struct MockSession {
     /// When set, frames use these dimensions instead of the session format
     /// (for the frame/format mismatch guard).
     pub frame_size: Option<(u32, u32)>,
+    /// Fail every `controls()` read with a backend error.
+    pub fail_controls: bool,
+    /// Delay every `flush()` by this long (for deadline tests).
+    pub flush_delay: Option<std::time::Duration>,
     pub closed: bool,
     /// Successful `set_control` calls, in order (pipeline tests observe mode
     /// re-entry and lock ordering).
@@ -145,6 +149,8 @@ impl MockSession {
             grab_count: 0,
             stale_by: None,
             frame_size: None,
+            fail_controls: false,
+            flush_delay: None,
             closed: false,
             control_writes: Vec::new(),
             ledger: None,
@@ -158,6 +164,9 @@ impl CameraSession for MockSession {
     }
 
     fn controls(&self) -> Result<Vec<ControlDescriptor>> {
+        if self.fail_controls {
+            return Err(Error::Backend("mock controls read failed".into()));
+        }
         Ok(self.controls.clone())
     }
 
@@ -242,6 +251,13 @@ impl CameraSession for MockSession {
         let mut frame = synthetic_frame(width, height);
         frame.timestamp = self.stale_by.map(|age| std::time::Instant::now() - age);
         Ok(frame)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if let Some(delay) = self.flush_delay {
+            std::thread::sleep(delay);
+        }
+        self.grab().map(|_| ())
     }
 
     fn close(&mut self) -> Result<()> {

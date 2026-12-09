@@ -191,6 +191,9 @@ fn grab_with_retries(
 ) -> Result<Frame> {
     let mut attempts: usize = 0;
     loop {
+        if Instant::now() >= deadline {
+            return Err(Error::GrabTimeout);
+        }
         match session.grab() {
             Ok(frame) => return Ok(frame),
             Err(Error::GrabTimeout) => {
@@ -236,28 +239,36 @@ fn grab_fresh(
     }
 }
 
-/// Discard queued frames before the shot. A timeout is not fatal here: the
-/// grab that follows retries under the same deadline.
-fn flush_queued(session: &mut dyn CameraSession) -> Result<()> {
-    match session.flush() {
-        Ok(()) | Err(Error::GrabTimeout) => Ok(()),
-        Err(e) => Err(e),
+/// Discard queued frames before the shot. The flush itself can block (the
+/// backend read has its own timeout), so the absolute grab deadline is checked
+/// before and after it: a slow flush must not silently buy a second budget.
+fn flush_queued(session: &mut dyn CameraSession, deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(Error::GrabTimeout);
     }
+    match session.flush() {
+        Ok(()) | Err(Error::GrabTimeout) => {}
+        Err(e) => return Err(e),
+    }
+    if Instant::now() >= deadline {
+        return Err(Error::GrabTimeout);
+    }
+    Ok(())
 }
 
 /// True when the device currently reports exposure locked. `exposure_auto` is
 /// the tool-facing boolean (`false` = locked); `None` when the camera does not
-/// expose it or the read fails.
-fn exposure_locked_now(session: &mut dyn CameraSession) -> Option<bool> {
-    let controls = session.controls().ok()?;
+/// expose it. A failed control read is an error, not "unlocked".
+fn exposure_locked_now(session: &mut dyn CameraSession) -> Result<Option<bool>> {
+    let controls = session.controls()?;
     let current = controls
         .iter()
         .find(|c| c.id == "exposure_auto")
-        .and_then(|c| c.current.as_ref())?;
-    match current {
-        ControlValue::Bool(auto) => Some(!*auto),
+        .and_then(|c| c.current.as_ref());
+    Ok(match current {
+        Some(ControlValue::Bool(auto)) => Some(!*auto),
         _ => None,
-    }
+    })
 }
 
 fn try_lock_exposure(session: &mut dyn CameraSession) -> Result<(bool, Option<String>)> {
@@ -296,7 +307,7 @@ pub fn run_capture(
     let mut controls_applied = Vec::new();
     let mut controls_rejected = Vec::new();
     let mut controls_affect_settle = false;
-    let before = session.controls().unwrap_or_default();
+    let before = session.controls()?;
     // Stable sort: value controls first, then mode flags. Request order is
     // preserved within each group.
     let mut ordered: Vec<&(String, ControlValue)> = req.controls.iter().collect();
@@ -337,7 +348,7 @@ pub fn run_capture(
         // Warm path: no convergence. Best-effort lock — if the device is not
         // locked yet, a new lock needs the post-lock delay.
         if req.lock_exposure {
-            match exposure_locked_now(session) {
+            match exposure_locked_now(session)? {
                 Some(true) => exposure_locked = true,
                 _ => {
                     let (applied, reason) = try_lock_exposure(session)?;
@@ -349,12 +360,12 @@ pub fn run_capture(
                 }
             }
         } else {
-            exposure_locked = exposure_locked_now(session).unwrap_or(false);
+            exposure_locked = exposure_locked_now(session)?.unwrap_or(false);
         }
         let deadline = Instant::now() + cfg.grab_budget;
         // The one-slot queue holds at most one stale frame; flush pops it, and
         // grab_fresh rejects a frame whose PTS is older than the budget.
-        flush_queued(session)?;
+        flush_queued(session, deadline)?;
         let frame = grab_fresh(session, cfg, deadline)?;
         settle_ms_used = t0.elapsed().as_millis() as u64;
         frame
@@ -375,13 +386,13 @@ pub fn run_capture(
                 std::thread::sleep(Duration::from_millis(cfg.lock_delay_ms));
             }
         } else {
-            exposure_locked = exposure_locked_now(session).unwrap_or(false);
+            exposure_locked = exposure_locked_now(session)?.unwrap_or(false);
             if exposure_locked {
                 exposure_lock_reason = Some("already locked; no auto convergence".into());
             }
         }
         let deadline = Instant::now() + cfg.grab_budget;
-        flush_queued(session)?;
+        flush_queued(session, deadline)?;
         let frame = grab_fresh(session, cfg, deadline)?;
         settle_ms_used = t0.elapsed().as_millis() as u64;
         frame
@@ -416,7 +427,7 @@ pub fn settle_only(
     settle_ms: u64,
     pinned: &[String],
 ) -> Result<u64> {
-    let before = session.controls().unwrap_or_default();
+    let before = session.controls()?;
     let saved: Vec<(String, ControlValue)> = CONTINUOUS_MODES
         .iter()
         .filter(|mode| !pinned.iter().any(|p| p == *mode))
@@ -662,6 +673,37 @@ mod tests {
             brightness < focus,
             "value controls must precede mode flags: {:?}",
             s.control_writes
+        );
+    }
+
+    #[test]
+    fn control_read_failure_surfaces() {
+        let mut s = MockSession::new_small();
+        s.fail_controls = true;
+        let req = CaptureRequest::default();
+        let err = run_capture(&mut s, true, &req, &cold_cfg(0)).unwrap_err();
+        assert_eq!(err.code(), "backend_error");
+        assert!(err.to_string().contains("controls read failed"));
+    }
+
+    #[test]
+    fn slow_flush_does_not_extend_the_budget() {
+        let mut s = MockSession::new_small();
+        s.flush_delay = Some(Duration::from_millis(300));
+        let cfg = SettleConfig {
+            settle_ms: 0,
+            lock_delay_ms: 0,
+            grab_budget: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let req = CaptureRequest::default();
+        let t0 = Instant::now();
+        let err = run_capture(&mut s, true, &req, &cfg).unwrap_err();
+        assert_eq!(err.code(), "grab_timeout");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            s.grab_count, 1,
+            "the flush consumed the budget; no grab may start after it"
         );
     }
 

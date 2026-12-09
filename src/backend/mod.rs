@@ -53,6 +53,9 @@ pub enum Error {
     /// The frame delivered by the device is older than the freshness budget.
     #[error("device delivered a stale frame")]
     StaleFrame,
+    /// The delivered frame's dimensions do not match the active format.
+    #[error("frame {frame} does not match the active format {active}")]
+    FrameFormatMismatch { frame: String, active: String },
     /// macOS TCC camera permission denied for the responsible process (plan §8).
     #[error("macOS camera permission (TCC) denied for this process")]
     TccDenied,
@@ -74,6 +77,7 @@ impl Error {
             Error::DeviceBusy(_) => "device_busy",
             Error::GrabTimeout => "grab_timeout",
             Error::StaleFrame => "stale_frame",
+            Error::FrameFormatMismatch { .. } => "frame_format_mismatch",
             Error::TccDenied => "tcc_denied",
             Error::Backend(_) => "backend_error",
         }

@@ -209,7 +209,8 @@ mod internal {
         AVMediaTypeAudio, AVMediaTypeClosedCaption, AVMediaTypeDepthData, AVMediaTypeMetadata,
         AVMediaTypeMetadataObject, AVMediaTypeMuxed, AVMediaTypeSubtitle, AVMediaTypeText,
         AVMediaTypeTimecode, AVMediaTypeVideo, CGPoint, CMSampleBufferGetImageBuffer,
-        CMVideoFormatDescriptionGetDimensions, CVImageBufferRef, CVPixelBufferGetBaseAddress,
+        CMTimeMake, CMVideoFormatDescriptionGetDimensions, CVImageBufferRef,
+        CVPixelBufferGetBaseAddress,
         CVPixelBufferGetDataSize, CVPixelBufferLockBaseAddress, CVPixelBufferUnlockBaseAddress,
         NSObject, OSType,
     };
@@ -1059,30 +1060,70 @@ mod internal {
 
             let mut selected_format: *mut Object = std::ptr::null_mut();
             let mut selected_range: *mut Object = std::ptr::null_mut();
+            let mut selected_min_fps = 0.0_f64;
+            let mut selected_max_fps = 0.0_f64;
+            let mut found = false;
+            let wanted_fps = f64::from(descriptor.frame_rate());
+            // Older Apple cameras (i.e. iMac 2013) return 29.97000002997 for a
+            // 30 fps request; the same tolerance covers those ranges.
+            const FPS_EPSILON: f64 = 0.999;
 
-            for format in format_list {
-                let format_desc_ref: CMFormatDescriptionRef =
-                    unsafe { msg_send![format.internal, performSelector: format_description_sel] };
-                let dimensions = unsafe { CMVideoFormatDescriptionGetDimensions(format_desc_ref) };
-
-                if dimensions.height == descriptor.resolution().height() as i32
-                    && dimensions.width == descriptor.resolution().width() as i32
-                {
-                    selected_format = format.internal;
-
+            // Patched by webcam-mcp: match resolution + FourCC + a range that
+            // contains the requested rate as one tuple, and stop at the first
+            // full match. Upstream kept scanning after a dimension match, so a
+            // later format could be paired with an earlier format's range.
+            // Prefer the bi-planar 420v variant when a camera exposes both
+            // 420v and packed yuvs under the same FrameFormat: packed buffers
+            // can carry row padding our converter does not see.
+            for prefer_biplanar in [true, false] {
+                'formats: for format in &format_list {
+                    if format.fourcc != descriptor.format() {
+                        continue;
+                    }
+                    let format_desc_ref: CMFormatDescriptionRef = unsafe {
+                        msg_send![format.internal, performSelector: format_description_sel]
+                    };
+                    let raw_fcc = unsafe {
+                        CMFormatDescriptionGetMediaSubType(format_desc_ref as *mut c_void)
+                    };
+                    let biplanar = matches!(
+                        raw_fcc,
+                        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                            | kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                            | kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    );
+                    if prefer_biplanar && !biplanar {
+                        continue;
+                    }
+                    let dimensions =
+                        unsafe { CMVideoFormatDescriptionGetDimensions(format_desc_ref) };
+                    if dimensions.height != descriptor.resolution().height() as i32
+                        || dimensions.width != descriptor.resolution().width() as i32
+                    {
+                        continue;
+                    }
                     for range in ns_arr_to_vec::<AVFrameRateRange>(unsafe {
                         msg_send![format.internal, videoSupportedFrameRateRanges]
                     }) {
+                        let min_fps: f64 = unsafe { msg_send![range.inner, minFrameRate] };
                         let max_fps: f64 = unsafe { msg_send![range.inner, maxFrameRate] };
-                        // Older Apple cameras (i.e. iMac 2013) return 29.97000002997 as FPS.
-                        if (f64::from(descriptor.frame_rate()) - max_fps).abs() < 0.999 {
+                        if wanted_fps + FPS_EPSILON >= min_fps
+                            && wanted_fps <= max_fps + FPS_EPSILON
+                        {
+                            selected_format = format.internal;
                             selected_range = range.inner;
-                            break;
+                            selected_min_fps = min_fps;
+                            selected_max_fps = max_fps;
+                            found = true;
+                            break 'formats;
                         }
                     }
                 }
+                if found {
+                    break;
+                }
             }
-            if selected_range.is_null() || selected_format.is_null() {
+            if !found || selected_format.is_null() {
                 return Err(NokhwaError::SetPropertyError {
                     property: "CameraFormat".to_string(),
                     value: descriptor.to_string(),
@@ -1091,18 +1132,41 @@ mod internal {
             }
 
             let activefmtkey = str_to_nsstr("activeFormat");
-            let min_frame_duration = str_to_nsstr("minFrameDuration");
-            let active_video_min_frame_duration = str_to_nsstr("activeVideoMinFrameDuration");
-            let active_video_max_frame_duration = str_to_nsstr("activeVideoMaxFrameDuration");
             let _: () =
                 unsafe { msg_send![self.inner, setValue:selected_format forKey:activefmtkey] };
-            let min_frame_duration: *mut Object =
-                unsafe { msg_send![selected_range, valueForKey: min_frame_duration] };
+
+            // Patched by webcam-mcp: use the range's exact endpoint values
+            // when the request is at an endpoint (cameras report rates such as
+            // 30.00003, and a simplified 1/30 CMTime is rejected as outside
+            // the range). For a continuous range, build the exact 1/fps value.
+            let min_frame_duration_key = str_to_nsstr("minFrameDuration");
+            let max_frame_duration_key = str_to_nsstr("maxFrameDuration");
+            let duration_value: *mut Object = if (wanted_fps - selected_max_fps).abs()
+                < FPS_EPSILON
+            {
+                unsafe { msg_send![selected_range, valueForKey:min_frame_duration_key] }
+            } else if (wanted_fps - selected_min_fps).abs() < FPS_EPSILON {
+                unsafe { msg_send![selected_range, valueForKey:max_frame_duration_key] }
+            } else {
+                let duration = unsafe { CMTimeMake(1, wanted_fps as i32) };
+                let duration_type = CString::new("{?=qiIq}").unwrap();
+                unsafe {
+                    msg_send![
+                        class!(NSValue),
+                        valueWithBytes: &duration as *const _ as *const std::ffi::c_void
+                        objCType: duration_type.as_ptr()
+                    ]
+                }
+            };
+            let active_video_min_frame_duration =
+                str_to_nsstr("activeVideoMinFrameDuration");
+            let active_video_max_frame_duration =
+                str_to_nsstr("activeVideoMaxFrameDuration");
             let _: () = unsafe {
-                msg_send![self.inner, setValue:min_frame_duration forKey:active_video_min_frame_duration]
+                msg_send![self.inner, setValue:duration_value forKey:active_video_min_frame_duration]
             };
             let _: () = unsafe {
-                msg_send![self.inner, setValue:min_frame_duration forKey:active_video_max_frame_duration]
+                msg_send![self.inner, setValue:duration_value forKey:active_video_max_frame_duration]
             };
             Ok(())
         }

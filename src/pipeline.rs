@@ -368,6 +368,12 @@ pub fn run_capture(
     };
 
     let actual_format = session.active_format()?;
+    if frame.width != actual_format.width || frame.height != actual_format.height {
+        return Err(Error::FrameFormatMismatch {
+            frame: format!("{}x{}", frame.width, frame.height),
+            active: format!("{}x{}", actual_format.width, actual_format.height),
+        });
+    }
     Ok(CaptureOutcome {
         frame,
         actual_format,
@@ -579,6 +585,17 @@ mod tests {
         let req = CaptureRequest::default();
         let err = run_capture(&mut s, true, &req, &cold_cfg(0)).unwrap_err();
         assert_eq!(err.code(), "stale_frame");
+    }
+
+    #[test]
+    fn frame_format_mismatch_is_rejected() {
+        let mut s = MockSession::new_small(); // active 64x48
+        s.frame_size = Some((32, 24));
+        let req = CaptureRequest::default();
+        let err = run_capture(&mut s, true, &req, &cold_cfg(0)).unwrap_err();
+        assert_eq!(err.code(), "frame_format_mismatch");
+        assert!(err.to_string().contains("32x24"));
+        assert!(err.to_string().contains("64x48"));
     }
 
     #[test]

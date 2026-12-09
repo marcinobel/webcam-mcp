@@ -446,7 +446,11 @@ changed the design, plus one implementation limitation that remains:
   before the session starts — every capture came back 1920x1080 even for a 640x480 request,
   and `open_stream`'s pre-open `refresh_camera_format()` also discarded the request. The
   vendored `open_stream` now applies the format after `start()` (the proven `capture.swift`
-  recipe). `active_format()` reads the device, so responses state what actually runs; the
+  recipe). `choose_format` scores aspect ratio first, then area (smallest covering format,
+  else largest below), and rejects a request with no candidate within 10% aspect tolerance.
+  The vendored `set_all_locked` matches resolution + FourCC + frame-rate range as one tuple,
+  sets the exact requested rate, and `set_format` verifies the applied FourCC and restores
+  the previous format if the rebuild fails. `active_format()` reads the device, so responses state what actually runs; the
   reported `fps` comes from `activeVideoMinFrameDuration`, not the advertised range maximum.
 
 - **Warm-path freshness is guaranteed within the configured budget (resolved).** The vendored

@@ -112,6 +112,9 @@ pub struct MockSession {
     pub grab_count: usize,
     /// When set, every returned frame claims this age (for stale-frame tests).
     pub stale_by: Option<std::time::Duration>,
+    /// When set, frames use these dimensions instead of the session format
+    /// (for the frame/format mismatch guard).
+    pub frame_size: Option<(u32, u32)>,
     pub closed: bool,
     /// Successful `set_control` calls, in order (pipeline tests observe mode
     /// re-entry and lock ordering).
@@ -141,6 +144,7 @@ impl MockSession {
             grab_failures_left: 0,
             grab_count: 0,
             stale_by: None,
+            frame_size: None,
             closed: false,
             control_writes: Vec::new(),
             ledger: None,
@@ -232,7 +236,10 @@ impl CameraSession for MockSession {
             return Err(Error::GrabTimeout);
         }
         self.grab_count += 1;
-        let mut frame = synthetic_frame(self.format.width, self.format.height);
+        let (width, height) = self
+            .frame_size
+            .unwrap_or((self.format.width, self.format.height));
+        let mut frame = synthetic_frame(width, height);
         frame.timestamp = self.stale_by.map(|age| std::time::Instant::now() - age);
         Ok(frame)
     }

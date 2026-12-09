@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 use webcam_mcp::backend::nokhwa::NokhwaBackend;
-use webcam_mcp::backend::{CameraBackend, ControlValue, FormatRequest};
+use webcam_mcp::backend::{CameraBackend, ControlValue, Error, FormatRequest};
 use webcam_mcp::pipeline::{self, CaptureRequest, SettleConfig};
 
 #[test]
@@ -168,6 +168,155 @@ fn cold_capture_reenables_auto_exposure() {
         "cold capture re-entered auto exposure; settle={}ms frame={}x{}",
         out.settle_ms_used, out.frame.width, out.frame.height
     );
+    session.close().ok();
+}
+
+#[test]
+#[ignore]
+fn format_requests_match_or_reject() {
+    let backend = NokhwaBackend::new();
+    let cameras = backend.list().expect("enumerate");
+    let cam = cameras
+        .iter()
+        .find(|c| c.human_name.to_lowercase().contains("s600"))
+        .expect("S600 present");
+
+    for (width, height, fps) in [
+        (640, 480, None),
+        (1280, 720, None),
+        (1920, 1080, Some(30.0)),
+        (1920, 1080, Some(60.0)),
+    ] {
+        let request = FormatRequest {
+            width: Some(width),
+            height: Some(height),
+            fps,
+            fourcc: None,
+        };
+        let mut session = backend
+            .open(cam, Some(&request))
+            .unwrap_or_else(|e| panic!("open {width}x{height}@{fps:?} failed: {e}"));
+        let actual = session.active_format().expect("active format");
+        assert_eq!(
+            (actual.width, actual.height),
+            (width, height),
+            "requested {width}x{height}, got {actual:?}"
+        );
+        if let Some(fps) = fps {
+            assert!(
+                (actual.fps - fps).abs() < 0.5,
+                "requested {fps} fps, got {}",
+                actual.fps
+            );
+        }
+        let frame = session.grab().expect("grab");
+        assert_eq!(
+            (frame.width, frame.height),
+            (width, height),
+            "frame does not match the active format"
+        );
+        println!(
+            "format OK: {width}x{height} requested {fps:?} -> {}x{}@{} {}",
+            actual.width, actual.height, actual.fps, actual.fourcc
+        );
+        session.close().ok();
+    }
+
+    // An explicit rate the device cannot do must be rejected, not silently
+    // promoted to the nearest supported rate.
+    let unsupported = FormatRequest {
+        width: Some(1920),
+        height: Some(1080),
+        fps: Some(120.0),
+        fourcc: None,
+    };
+    match backend.open(cam, Some(&unsupported)) {
+        Err(Error::NotSupportedByCamera { .. }) => {
+            println!("120 fps rejected as expected");
+        }
+        Ok(_) => panic!("120 fps should be rejected, but open succeeded"),
+        Err(e) => panic!("120 fps should be rejected, got {e}"),
+    }
+
+    // A rate strictly inside a continuous range (the built-in 1280x720 is
+    // 15–30) must be set exactly, not rounded to an endpoint.
+    let builtin = cameras
+        .iter()
+        .find(|c| c.human_name.to_lowercase().contains("macbook"))
+        .expect("built-in camera present");
+    let mid_rate = FormatRequest {
+        width: Some(1280),
+        height: Some(720),
+        fps: Some(20.0),
+        fourcc: None,
+    };
+    let mut session = backend
+        .open(builtin, Some(&mid_rate))
+        .expect("open built-in 1280x720@20");
+    let actual = session.active_format().expect("active format");
+    assert_eq!((actual.width, actual.height), (1280, 720));
+    assert!(
+        (actual.fps - 20.0).abs() < 0.5,
+        "requested 20 fps, got {}",
+        actual.fps
+    );
+    println!(
+        "mid-range fps OK: 1280x720@20 -> {}x{}@{}",
+        actual.width, actual.height, actual.fps
+    );
+    session.close().ok();
+}
+
+#[test]
+#[ignore]
+fn set_format_rebuilds_and_restores_on_failure() {
+    let backend = NokhwaBackend::new();
+    let cameras = backend.list().expect("enumerate");
+    let cam = cameras
+        .iter()
+        .find(|c| c.human_name.to_lowercase().contains("s600"))
+        .expect("S600 present");
+
+    let start = FormatRequest {
+        width: Some(640),
+        height: Some(480),
+        fps: None,
+        fourcc: None,
+    };
+    let mut session = backend.open(cam, Some(&start)).expect("open 640x480");
+    let changed = FormatRequest {
+        width: Some(1280),
+        height: Some(720),
+        fps: None,
+        fourcc: None,
+    };
+    let active = session.set_format(&changed).expect("set 1280x720");
+    assert_eq!((active.width, active.height), (1280, 720));
+    let frame = session.grab().expect("grab after format change");
+    assert_eq!((frame.width, frame.height), (1280, 720));
+
+    let unsupported = FormatRequest {
+        width: Some(1920),
+        height: Some(1080),
+        fps: Some(120.0),
+        fourcc: None,
+    };
+    let err = session
+        .set_format(&unsupported)
+        .expect_err("120 fps must be rejected");
+    assert!(
+        matches!(err, Error::NotSupportedByCamera { .. }),
+        "unexpected error: {err}"
+    );
+    let restored = session.active_format().expect("active after failure");
+    assert_eq!(
+        (restored.width, restored.height),
+        (1280, 720),
+        "a failed format change must keep the working format"
+    );
+    let frame = session.grab().expect("grab after failed change");
+    assert_eq!((frame.width, frame.height), (1280, 720));
+    println!("set_format: 640x480 -> 1280x720; 120 fps rejected and old format restored");
     session.close().ok();
 }
 

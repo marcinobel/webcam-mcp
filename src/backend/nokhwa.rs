@@ -607,18 +607,26 @@ fn build_camera(
     let chosen = choose_format(formats, req, current)?;
     match new_camera(index, chosen) {
         Ok(camera) => Ok(camera),
-        Err(e) => match max_fps_variant(formats, chosen) {
-            Some(alt) => {
-                tracing::debug!(
-                    requested = %chosen,
-                    fallback = %alt,
-                    error = %e,
-                    "frame rate not settable, retrying with the range maximum"
-                );
-                new_camera(index, alt)
+        Err(e) => {
+            // A maximum-rate fallback is only honest when the caller did not
+            // ask for a specific fps. An explicit rate that the device rejects
+            // must surface as not_supported_by_camera, not be silently raised.
+            if req.and_then(|r| r.fps).is_some() {
+                return Err(e);
             }
-            None => Err(e),
-        },
+            match max_fps_variant(formats, chosen) {
+                Some(alt) => {
+                    tracing::debug!(
+                        requested = %chosen,
+                        fallback = %alt,
+                        error = %e,
+                        "frame rate not settable, retrying with the range maximum"
+                    );
+                    new_camera(index, alt)
+                }
+                None => Err(e),
+            }
+        }
     }
 }
 
@@ -668,8 +676,18 @@ fn device_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
     cam.compatible_camera_formats().map_err(map_err)
 }
 
+/// Maximum allowed aspect-ratio difference (width/height) for a request to be
+/// considered satisfiable. 16:10 vs 16:9 is 0.044 and may match; 4:3 vs 16:9
+/// is 0.444 and must not silently replace a widescreen request.
+const ASPECT_TOLERANCE: f64 = 0.1;
+
 /// Pick the closest real device format for a request (own selector — the
 /// upstream `Closest` fulfillment is broken for the same AVFoundation reasons).
+///
+/// Aspect ratio is the primary score, area the tie-breaker: prefer the
+/// smallest format at least as large as the request, else the largest below.
+/// A partial request fills the missing dimension from the base aspect so a
+/// width-only request does not accidentally demand a square frame.
 fn choose_format(
     formats: &[CameraFormat],
     req: Option<&FormatRequest>,
@@ -683,19 +701,28 @@ fn choose_format(
             DEFAULT_FPS,
         )
     });
-    let want_w = req.and_then(|r| r.width).unwrap_or(base.width());
-    let want_h = req.and_then(|r| r.height).unwrap_or(base.height());
-    let want_fps = req
-        .and_then(|r| r.fps)
-        .map(|f| f.round().max(1.0) as u32)
-        .unwrap_or(base.frame_rate());
+    let base_aspect = f64::from(base.width()) / f64::from(base.height());
+    let (want_w, want_h) = match (req.and_then(|r| r.width), req.and_then(|r| r.height)) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, ((f64::from(w) / base_aspect).round().max(1.0)) as u32),
+        (None, Some(h)) => (((f64::from(h) * base_aspect).round().max(1.0)) as u32, h),
+        (None, None) => (base.width(), base.height()),
+    };
+    if want_w == 0 || want_h == 0 {
+        return Err(Error::InvalidParam(
+            "format width and height must be positive".into(),
+        ));
+    }
+    let want_fps = req.and_then(|r| r.fps).map(|f| f.round().max(1.0) as u32);
     let want_fmt = match req.and_then(|r| r.fourcc.as_deref()) {
         Some(s) => Some(parse_fourcc(s)?),
         None => None,
     };
+
     let candidates: Vec<&CameraFormat> = formats
         .iter()
         .filter(|f| want_fmt.is_none_or(|w| f.format() == w))
+        .filter(|f| f.width() > 0 && f.height() > 0)
         .collect();
     if candidates.is_empty() {
         let available: std::collections::BTreeSet<String> =
@@ -708,34 +735,66 @@ fn choose_format(
             ),
         });
     }
-    let explicit_fps = req.and_then(|r| r.fps).is_some();
-    let res_dist = |f: &CameraFormat| {
-        (i64::from(f.width()) - i64::from(want_w)).abs()
-            + (i64::from(f.height()) - i64::from(want_h)).abs()
-    };
-    let best_res = candidates.iter().map(|f| res_dist(f)).min().unwrap_or(0);
-    let same_res: Vec<&CameraFormat> = candidates
+
+    let want_aspect = f64::from(want_w) / f64::from(want_h);
+    let aspect_diff =
+        |f: &CameraFormat| (f64::from(f.width()) / f64::from(f.height()) - want_aspect).abs();
+    let best_aspect = candidates
+        .iter()
+        .map(|f| aspect_diff(f))
+        .fold(f64::INFINITY, f64::min);
+    if best_aspect > ASPECT_TOLERANCE {
+        return Err(Error::NotSupportedByCamera {
+            control: "format".into(),
+            reason: format!(
+                "no format within {:.0}% of the requested aspect ratio {want_w}x{want_h}",
+                ASPECT_TOLERANCE * 100.0
+            ),
+        });
+    }
+    let tied: Vec<&CameraFormat> = candidates
         .into_iter()
-        .filter(|f| res_dist(f) == best_res)
+        .filter(|f| aspect_diff(f) <= best_aspect + 1e-9)
         .collect();
-    let fps_dist = |f: &CameraFormat| (i64::from(f.frame_rate()) - i64::from(want_fps)).abs();
-    // Never default to a frame rate the device cannot set: listed minima are
-    // range floors, and `set_all` only matches a range's max. An explicit
-    // request keeps closest-match; `build_camera` retries the range max if the
-    // device still rejects it.
-    let pick = if explicit_fps {
-        same_res
-            .iter()
-            .min_by_key(|f| (fps_dist(f), std::cmp::Reverse(f.frame_rate())))
-    } else {
-        same_res
-            .iter()
-            .find(|f| f.frame_rate() == want_fps)
-            .or_else(|| same_res.iter().max_by_key(|f| f.frame_rate()))
-    };
-    pick.copied()
-        .ok_or_else(|| Error::Backend("no format candidates".into()))
+
+    let want_area = u64::from(want_w) * u64::from(want_h);
+    let area = |f: &CameraFormat| u64::from(f.width()) * u64::from(f.height());
+    let chosen = tied
+        .iter()
+        .filter(|f| area(f) >= want_area)
+        .min_by_key(|f| area(f))
         .copied()
+        .or_else(|| tied.iter().max_by_key(|f| area(f)).copied())
+        .ok_or_else(|| Error::Backend("no format candidates".into()))?;
+
+    // The device may expose the same resolution + FourCC in several frame-rate
+    // ranges. An explicit request is passed through exactly (the bindings
+    // validate it against the real ranges); otherwise prefer the base rate,
+    // then the highest advertised rate.
+    let same_res: Vec<&CameraFormat> = tied
+        .iter()
+        .filter(|f| {
+            f.width() == chosen.width()
+                && f.height() == chosen.height()
+                && f.format() == chosen.format()
+        })
+        .copied()
+        .collect();
+    let fps = match want_fps {
+        Some(fps) => fps,
+        None => same_res
+            .iter()
+            .find(|f| f.frame_rate() == base.frame_rate())
+            .map(|f| f.frame_rate())
+            .or_else(|| same_res.iter().map(|f| f.frame_rate()).max())
+            .unwrap_or(base.frame_rate()),
+    };
+    Ok(CameraFormat::new_from(
+        chosen.width(),
+        chosen.height(),
+        chosen.format(),
+        fps,
+    ))
 }
 
 fn format_descriptor(f: &CameraFormat) -> FormatDescriptor {
@@ -830,6 +889,14 @@ impl NokhwaSession {
         };
         camera.set_camera_control(known, setter).map_err(map_err)
     }
+
+    /// Best-effort reopen of the previous format after a failed format change.
+    fn restore_camera(&mut self, format: CameraFormat) -> Result<()> {
+        let mut camera = new_camera(&self.index, format)?;
+        camera.open_stream().map_err(map_err)?;
+        self.camera = Some(camera);
+        Ok(())
+    }
 }
 
 // The registry + spawn_blocking model requires Send (plan §5); this only
@@ -877,15 +944,67 @@ impl CameraSession for NokhwaSession {
     fn set_format(&mut self, f: &FormatRequest) -> Result<ActiveFormat> {
         let formats = device_formats(&self.index)?;
         let current = self.cam()?.camera_format();
+        // Resolve and validate the target before dropping the working camera.
+        let chosen = choose_format(&formats, Some(f), Some(current))?;
+        let old_applied = self.applied.clone();
+
         // Camera::set_camera_requset is unusable on 0.10.11/AVFoundation (it
         // goes through the broken compatible_* path) — rebuild the session with
         // the exact chosen format instead. One client per device: drop first.
         drop(self.camera.take());
-        let mut camera = build_camera(&self.index, &formats, Some(f), Some(current))?;
-        camera.open_stream().map_err(map_err)?;
+        let mut camera = match new_camera(&self.index, chosen) {
+            Ok(c) => c,
+            Err(e) => {
+                self.restore_camera(current).ok();
+                return Err(e);
+            }
+        };
+        if let Err(e) = camera.open_stream().map_err(map_err) {
+            self.restore_camera(current).ok();
+            return Err(e);
+        }
         self.camera = Some(camera);
         self.applied = Some(f.clone());
-        self.active_format()
+
+        let active = match self.active_format() {
+            Ok(active) => active,
+            Err(e) => {
+                self.applied = old_applied;
+                self.restore_camera(current).ok();
+                return Err(e);
+            }
+        };
+        // The device is the source of truth: a request that silently landed on
+        // another FourCC or frame rate is a rejection, not a success.
+        let fourcc_ok = parse_fourcc(&active.fourcc).ok() == Some(chosen.format());
+        let fps_ok = f.fps.is_none_or(|want| (active.fps - want).abs() < 1.0);
+        if !fourcc_ok || !fps_ok {
+            let err = if !fourcc_ok {
+                Error::NotSupportedByCamera {
+                    control: "fourcc".into(),
+                    reason: format!(
+                        "requested {} but the device applied {}",
+                        chosen.format(),
+                        active.fourcc
+                    ),
+                }
+            } else {
+                Error::NotSupportedByCamera {
+                    control: "fps".into(),
+                    reason: format!(
+                        "requested {} fps but the device applied {}",
+                        f.fps.unwrap_or_default(),
+                        active.fps
+                    ),
+                }
+            };
+            self.applied = old_applied;
+            if let Err(revert) = self.restore_camera(current) {
+                tracing::warn!(error = %revert, "could not restore the previous format");
+            }
+            return Err(err);
+        }
+        Ok(active)
     }
 
     fn format_satisfied(&mut self, f: &FormatRequest) -> Result<bool> {
@@ -1437,5 +1556,118 @@ mod tests {
             map_err(NokhwaError::ReadFrameError("timeout".into())),
             Error::GrabTimeout
         ));
+    }
+
+    fn fmt(w: u32, h: u32, fps: u32, fourcc: FrameFormat) -> CameraFormat {
+        CameraFormat::new_from(w, h, fourcc, fps)
+    }
+
+    fn request(width: u32, height: u32, fps: Option<f64>) -> FormatRequest {
+        FormatRequest {
+            width: Some(width),
+            height: Some(height),
+            fps,
+            fourcc: None,
+        }
+    }
+
+    #[test]
+    fn format_selection_prefers_aspect_over_vga() {
+        // The plan's canonical case: a 1280x720 request on a 1080p+VGA camera
+        // must choose 1080p, not the numerically closer VGA.
+        let formats = vec![
+            fmt(1920, 1080, 30, FrameFormat::YUYV),
+            fmt(640, 480, 30, FrameFormat::YUYV),
+        ];
+        let chosen = choose_format(&formats, Some(&request(1280, 720, None)), None).unwrap();
+        assert_eq!((chosen.width(), chosen.height()), (1920, 1080));
+    }
+
+    #[test]
+    fn format_selection_prefers_smallest_covering_area() {
+        let formats = vec![
+            fmt(3840, 2160, 30, FrameFormat::YUYV),
+            fmt(1920, 1080, 30, FrameFormat::YUYV),
+            fmt(1280, 720, 30, FrameFormat::YUYV),
+        ];
+        let chosen = choose_format(&formats, Some(&request(1600, 900, None)), None).unwrap();
+        assert_eq!((chosen.width(), chosen.height()), (1920, 1080));
+        let chosen = choose_format(&formats, Some(&request(2560, 1440, None)), None).unwrap();
+        assert_eq!((chosen.width(), chosen.height()), (3840, 2160));
+        let chosen = choose_format(&formats, Some(&request(640, 360, None)), None).unwrap();
+        assert_eq!((chosen.width(), chosen.height()), (1280, 720));
+        // Nothing at or above the request: take the largest available.
+        let chosen = choose_format(&formats, Some(&request(4096, 2304, None)), None).unwrap();
+        assert_eq!((chosen.width(), chosen.height()), (3840, 2160));
+    }
+
+    #[test]
+    fn format_selection_rejects_wrong_aspect() {
+        let formats = vec![fmt(640, 480, 30, FrameFormat::YUYV)];
+        let err = choose_format(&formats, Some(&request(1280, 720, None)), None).unwrap_err();
+        assert!(matches!(err, Error::NotSupportedByCamera { .. }));
+    }
+
+    #[test]
+    fn partial_width_preserves_the_base_aspect() {
+        let formats = vec![
+            fmt(1920, 1080, 30, FrameFormat::YUYV),
+            fmt(640, 480, 30, FrameFormat::YUYV),
+        ];
+        let req = FormatRequest {
+            width: Some(1280),
+            height: None,
+            fps: None,
+            fourcc: None,
+        };
+        let chosen = choose_format(&formats, Some(&req), None).unwrap();
+        // 1280 at the base 16:9 implies 720; 1080p is the smallest cover.
+        assert_eq!((chosen.width(), chosen.height()), (1920, 1080));
+    }
+
+    #[test]
+    fn explicit_fps_is_passed_through_exactly() {
+        let formats = vec![
+            fmt(1920, 1080, 30, FrameFormat::YUYV),
+            fmt(1920, 1080, 60, FrameFormat::YUYV),
+        ];
+        let chosen = choose_format(&formats, Some(&request(1920, 1080, Some(45.0))), None).unwrap();
+        assert_eq!(chosen.frame_rate(), 45);
+        assert_eq!((chosen.width(), chosen.height()), (1920, 1080));
+    }
+
+    #[test]
+    fn omitted_fps_prefers_base_then_max() {
+        let formats = vec![
+            fmt(1920, 1080, 15, FrameFormat::YUYV),
+            fmt(1920, 1080, 30, FrameFormat::YUYV),
+            fmt(1920, 1080, 60, FrameFormat::YUYV),
+        ];
+        let chosen = choose_format(&formats, Some(&request(1920, 1080, None)), None).unwrap();
+        assert_eq!(chosen.frame_rate(), 30);
+
+        let only_endpoints = vec![
+            fmt(1920, 1080, 15, FrameFormat::YUYV),
+            fmt(1920, 1080, 60, FrameFormat::YUYV),
+        ];
+        let chosen =
+            choose_format(&only_endpoints, Some(&request(1920, 1080, None)), None).unwrap();
+        assert_eq!(chosen.frame_rate(), 60);
+    }
+
+    #[test]
+    fn fourcc_filter_selects_the_requested_codec() {
+        let formats = vec![
+            fmt(1920, 1080, 30, FrameFormat::YUYV),
+            fmt(1920, 1080, 30, FrameFormat::MJPEG),
+        ];
+        let req = FormatRequest {
+            width: Some(1920),
+            height: Some(1080),
+            fps: None,
+            fourcc: Some("MJPG".into()),
+        };
+        let chosen = choose_format(&formats, Some(&req), None).unwrap();
+        assert_eq!(chosen.format(), FrameFormat::MJPEG);
     }
 }

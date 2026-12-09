@@ -160,7 +160,11 @@ The hardware suites share the physical cameras, so run them serially.
   position it cannot do returns `not_supported_by_camera`. There is no silent emulation.
 - **Format**: the session preset overrides `activeFormat` at commit, so the vendored
   backend applies the requested format *after* the stream starts — a requested
-  640x480 or 1280x720 sticks. The reported `fps` is read from
+  640x480 or 1280x720 sticks. Selection scores aspect ratio first, then area (smallest
+  format at least as large as the request, else the largest below); a request with no
+  candidate within 10% aspect tolerance is rejected instead of silently replaced. An
+  explicit `fps` is set exactly when the format's range supports it, and a FourCC that the
+  device did not apply is an error. The reported `fps` is read from
   `activeVideoMinFrameDuration`, so it reflects what the device is actually doing.
 - **macOS permission**: the Camera prompt is attributed to the responsible process (the
   client app or terminal that launched the server). Denial surfaces as a structured

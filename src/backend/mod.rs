@@ -1,0 +1,214 @@
+//! Backend abstraction contract (plan §4).
+//!
+//! All methods are **synchronous by design**: tool handlers run them inside
+//! `tokio::task::spawn_blocking` per the §5 execution model. No `#[async_trait]`,
+//! no async methods in these traits.
+//!
+//! This module also owns the **single error vocabulary** (`Error` + `Error::code`)
+//! that every tool rejection and failure maps to (plan §4, §6).
+
+pub mod mock;
+pub mod nokhwa;
+
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The single error enum for the whole server (plan §4, §6).
+///
+/// Every tool's rejections and failures use this vocabulary — codes are stable,
+/// machine-readable strings surfaced in `structuredContent` and CLI output.
+/// Do not add tool-specific error types elsewhere.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum Error {
+    /// Unknown camera reference (registry name, unique string, name match, index).
+    #[error("camera not found: {0}")]
+    NotFound(String),
+    /// The camera itself does not support this control/feature.
+    #[error("control '{control}' not supported by this camera: {reason}")]
+    NotSupportedByCamera { control: String, reason: String },
+    /// The camera may support it, but the backend does not expose it (yet).
+    #[error("backend does not expose '{feature}'")]
+    NotExposedByBackend { feature: String },
+    /// Numeric value outside the control's advertised range.
+    #[error("value {value} for '{control}' out of range {range}")]
+    OutOfRange {
+        control: String,
+        value: String,
+        range: String,
+    },
+    /// Bad parameter at the schema boundary (out-of-bounds value, unknown field).
+    #[error("invalid parameter: {0}")]
+    InvalidParam(String),
+    /// Camera was present but is gone (unplug, bus reset).
+    #[error("camera offline: {0}")]
+    DeviceOffline(String),
+    /// In-flight cap reached (one capture per camera, global cap 4 — plan §5).
+    #[error("camera busy: {0}")]
+    DeviceBusy(String),
+    /// Cooperative deadline elapsed waiting for a fresh frame (plan §7 step 4).
+    #[error("timed out waiting for a fresh frame")]
+    GrabTimeout,
+    /// macOS TCC camera permission denied for the responsible process (plan §8).
+    #[error("macOS camera permission (TCC) denied for this process")]
+    TccDenied,
+    /// Anything else, with context. Never let a raw backend error escape unlabelled.
+    #[error("backend error: {0}")]
+    Backend(String),
+}
+
+impl Error {
+    /// Stable machine-readable code (plan §4/§6 wire vocabulary).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Error::NotFound(_) => "not_found",
+            Error::NotSupportedByCamera { .. } => "not_supported_by_camera",
+            Error::NotExposedByBackend { .. } => "not_exposed_by_backend",
+            Error::OutOfRange { .. } => "out_of_range",
+            Error::InvalidParam(_) => "invalid_param",
+            Error::DeviceOffline(_) => "device_offline",
+            Error::DeviceBusy(_) => "device_busy",
+            Error::GrabTimeout => "grab_timeout",
+            Error::TccDenied => "tcc_denied",
+            Error::Backend(_) => "backend_error",
+        }
+    }
+}
+
+/// Tool-facing control value (plan §4). schemars emits the tool input schema
+/// from this; the CLI parses `key=value` against the same type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ControlValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+impl std::fmt::Display for ControlValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ControlValue::Bool(b) => write!(f, "{b}"),
+            ControlValue::Int(i) => write!(f, "{i}"),
+            ControlValue::Float(x) => write!(f, "{x}"),
+            ControlValue::Str(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueType {
+    Bool,
+    Int,
+    Float,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Range {
+    pub min: f64,
+    pub max: f64,
+    pub step: Option<f64>,
+}
+
+/// What a camera exposes for one control (plan §4 `ControlState`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDescriptor {
+    /// Tool-facing snake_case name (`brightness`, `focus_auto`, ...).
+    pub id: String,
+    pub label: String,
+    pub value_type: ValueType,
+    pub range: Option<Range>,
+    pub default: Option<ControlValue>,
+    pub auto_supported: bool,
+    pub manual_supported: bool,
+    pub current: Option<ControlValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormatDescriptor {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    /// FourCC string as reported by the backend, e.g. `"YUY2"`, `"MJPG"`, `"I420"`.
+    pub fourcc: String,
+}
+
+/// Partial format request — fields left `None` are chosen by the backend.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FormatRequest {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+    pub fourcc: Option<String>,
+}
+
+/// The format actually in effect — the device is the source of truth
+/// (plan §7: sessions reset `activeFormat`; never assume the request stuck).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveFormat {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub fourcc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub formats: Vec<FormatDescriptor>,
+    pub controls: Vec<ControlDescriptor>,
+}
+
+/// Raw enumeration result (plan §4 `CameraDescriptor`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraDescriptor {
+    /// Backend id: `"nokhwa-avf"`, `"nokhwa-v4l2"`, `"mock"`, ...
+    pub backend: String,
+    pub index: u32,
+    /// Population is backend-dependent — never assume (plan §5 day-1 probe).
+    pub unique_string: Option<String>,
+    pub human_name: String,
+}
+
+/// One captured frame.
+///
+/// `timestamp` is set only where the backend provides a real PTS (plan §4:
+/// nokhwa's `Buffer` documents none — freshness falls back to `captured_at`
+/// elapsed-time + frame-count). `captured_at` is always stamped by the wrapper.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    /// RGB24, row-major, `width * height * 3` bytes.
+    pub rgb: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub captured_at: Instant,
+    pub timestamp: Option<Instant>,
+}
+
+pub trait CameraBackend: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn list(&self) -> Result<Vec<CameraDescriptor>>;
+    fn capabilities(&self, d: &CameraDescriptor) -> Result<Capabilities>;
+    fn open(
+        &self,
+        d: &CameraDescriptor,
+        fmt: Option<&FormatRequest>,
+    ) -> Result<Box<dyn CameraSession + Send>>;
+}
+
+/// An open camera session. `Send` (not `Sync`): ownership transfers into
+/// `spawn_blocking` for the duration of a capture (plan §5 execution model).
+pub trait CameraSession: Send {
+    fn active_format(&self) -> Result<ActiveFormat>;
+    fn controls(&self) -> Result<Vec<ControlDescriptor>>;
+    /// Validate type + range against the advertised descriptor; reject honestly
+    /// with the §4 error enum — never emulate silently (plan §6).
+    fn set_control(&mut self, id: &str, value: ControlValue) -> Result<()>;
+    /// Apply a format request and report what the device actually settled on.
+    fn set_format(&mut self, f: &FormatRequest) -> Result<ActiveFormat>;
+    /// Blocking grab. The pipeline (plan §7) owns retry/deadline policy around
+    /// this call; implementations may do minimal per-call retries.
+    fn grab(&mut self) -> Result<Frame>;
+    fn close(&mut self) -> Result<()>;
+}

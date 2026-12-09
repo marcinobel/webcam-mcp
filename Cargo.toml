@@ -1,0 +1,27 @@
+[package]
+name = "webcam-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "MCP server for USB and built-in webcams (macOS/Linux/Windows) with stable identity, warm sessions, and settle pipeline"
+
+[dependencies]
+# Transports are explicit features in rmcp 3.x — `server`/default do NOT pull
+# transport-io (plan §3, lens-review must-fix #1). Do not remove transport-io.
+rmcp = { version = "3.12", features = ["server", "macros", "schemars", "transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+# camera-sync-impl: nokhwa's Camera is !Send/!Sync by default; this feature
+# provides the Send impl the registry + spawn_blocking model relies on (plan §5).
+# If cargo rejects this feature name, the P1 spike failed — fall back to
+# owner-thread confinement per plan §5 and report before anything else.
+nokhwa = { version = "0.10", features = ["input-native", "camera-sync-impl"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "6"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }

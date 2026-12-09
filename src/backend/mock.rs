@@ -1,0 +1,276 @@
+//! In-memory fake cameras for tests (plan §3 `tests/mock_backend`, §5 take-out
+//! protocol, §9 P1 acceptance). Compiled into the library so unit tests,
+//! integration tests, and tool tests share one fixture.
+//!
+//! The mock behaves honestly: unknown controls and out-of-range values are
+//! rejected with the same §4 error codes the real backend must produce, so
+//! server-side tests exercise the real rejection paths.
+
+use super::{
+    ActiveFormat, CameraBackend, CameraDescriptor, CameraSession, Capabilities, ControlDescriptor,
+    ControlValue, Error, FormatDescriptor, FormatRequest, Frame, Range, Result, ValueType,
+};
+use std::sync::{Arc, Mutex};
+
+fn standard_formats() -> Vec<FormatDescriptor> {
+    vec![
+        FormatDescriptor { width: 3840, height: 2160, fps: 30.0, fourcc: "YUY2".into() },
+        FormatDescriptor { width: 1920, height: 1080, fps: 30.0, fourcc: "YUY2".into() },
+        FormatDescriptor { width: 1280, height: 720, fps: 30.0, fourcc: "YUY2".into() },
+        FormatDescriptor { width: 640, height: 480, fps: 30.0, fourcc: "YUY2".into() },
+    ]
+}
+
+fn standard_controls() -> Vec<ControlDescriptor> {
+    vec![
+        ControlDescriptor {
+            id: "brightness".into(),
+            label: "Brightness".into(),
+            value_type: ValueType::Int,
+            range: Some(Range { min: 0.0, max: 100.0, step: Some(1.0) }),
+            default: Some(ControlValue::Int(50)),
+            auto_supported: false,
+            manual_supported: true,
+            current: Some(ControlValue::Int(50)),
+        },
+        ControlDescriptor {
+            id: "focus_auto".into(),
+            label: "Autofocus".into(),
+            value_type: ValueType::Bool,
+            range: None,
+            default: Some(ControlValue::Bool(true)),
+            auto_supported: true,
+            manual_supported: true,
+            current: Some(ControlValue::Bool(true)),
+        },
+        ControlDescriptor {
+            id: "exposure_auto".into(),
+            label: "Auto-Exposure".into(),
+            value_type: ValueType::Bool,
+            range: None,
+            default: Some(ControlValue::Bool(true)),
+            auto_supported: true,
+            manual_supported: true,
+            current: Some(ControlValue::Bool(true)),
+        },
+    ]
+}
+
+/// Synthetic RGB24 gradient at the session's current format — small formats
+/// only in tests; a 4K frame is ~24 MB.
+fn synthetic_frame(width: u32, height: u32) -> Frame {
+    let (w, h) = (width as usize, height as usize);
+    let mut rgb = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            rgb[i] = (x % 256) as u8;
+            rgb[i + 1] = (y % 256) as u8;
+            rgb[i + 2] = 128;
+        }
+    }
+    Frame {
+        rgb,
+        width,
+        height,
+        captured_at: std::time::Instant::now(),
+        timestamp: None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MockSession {
+    pub format: ActiveFormat,
+    pub controls: Vec<ControlDescriptor>,
+    /// Fail this many `grab()` calls (with `grab_timeout`) before succeeding —
+    /// exercises the §7 step-4 retry path.
+    pub grab_failures_left: usize,
+    pub grab_count: usize,
+    pub closed: bool,
+}
+
+impl MockSession {
+    pub fn new_small() -> Self {
+        Self {
+            format: ActiveFormat { width: 64, height: 48, fps: 30.0, fourcc: "YUY2".into() },
+            controls: standard_controls(),
+            grab_failures_left: 0,
+            grab_count: 0,
+            closed: false,
+        }
+    }
+}
+
+impl CameraSession for MockSession {
+    fn active_format(&self) -> Result<ActiveFormat> {
+        Ok(self.format.clone())
+    }
+
+    fn controls(&self) -> Result<Vec<ControlDescriptor>> {
+        Ok(self.controls.clone())
+    }
+
+    fn set_control(&mut self, id: &str, value: ControlValue) -> Result<()> {
+        if self.closed {
+            return Err(Error::DeviceOffline("mock session closed".into()));
+        }
+        let c = self
+            .controls
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| Error::NotSupportedByCamera {
+                control: id.into(),
+                reason: "unknown control".into(),
+            })?;
+        let type_ok = match (&value, c.value_type) {
+            (ControlValue::Bool(_), ValueType::Bool) => true,
+            (ControlValue::Int(_), ValueType::Int) => true,
+            (ControlValue::Float(_), ValueType::Float) => true,
+            _ => false,
+        };
+        if !type_ok {
+            return Err(Error::InvalidParam(format!(
+                "control '{id}' expects {:?}, got {value}",
+                c.value_type
+            )));
+        }
+        if let Some(r) = c.range {
+            let num = match &value {
+                ControlValue::Int(v) => Some(*v as f64),
+                ControlValue::Float(v) => Some(*v),
+                _ => None,
+            };
+            if let Some(v) = num {
+                if v < r.min || v > r.max {
+                    return Err(Error::OutOfRange {
+                        control: id.into(),
+                        value: value.to_string(),
+                        range: format!("{}..{}", r.min, r.max),
+                    });
+                }
+            }
+        }
+        c.current = Some(value);
+        Ok(())
+    }
+
+    fn set_format(&mut self, f: &FormatRequest) -> Result<ActiveFormat> {
+        let mut fmt = self.format.clone();
+        if let Some(w) = f.width {
+            fmt.width = w;
+        }
+        if let Some(h) = f.height {
+            fmt.height = h;
+        }
+        if let Some(fps) = f.fps {
+            fmt.fps = fps;
+        }
+        if let Some(fc) = &f.fourcc {
+            fmt.fourcc = fc.clone();
+        }
+        self.format = fmt.clone();
+        Ok(fmt)
+    }
+
+    fn grab(&mut self) -> Result<Frame> {
+        if self.closed {
+            return Err(Error::DeviceOffline("mock session closed".into()));
+        }
+        if self.grab_failures_left > 0 {
+            self.grab_failures_left -= 1;
+            return Err(Error::GrabTimeout);
+        }
+        self.grab_count += 1;
+        Ok(synthetic_frame(self.format.width, self.format.height))
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+pub struct MockBackend {
+    pub descriptors: Vec<CameraDescriptor>,
+    /// Injected failure on every `open()` — e.g. `Error::TccDenied`,
+    /// `Error::DeviceOffline` — for the §9 acceptance paths.
+    pub fail_open_with: Option<Error>,
+    /// Seed value for `MockSession::grab_failures_left` on every new session.
+    pub grab_failures_on_open: usize,
+    pub open_count: Arc<Mutex<usize>>,
+}
+
+impl MockBackend {
+    /// One built-in-like camera (index 0) and one S600-like camera (index 1),
+    /// mirroring `system_profiler SPCameraDataType` output on the dev machine.
+    pub fn new() -> Self {
+        Self {
+            descriptors: vec![
+                CameraDescriptor {
+                    backend: "mock-avf".into(),
+                    index: 0,
+                    unique_string: Some("builtin-6C707041".into()),
+                    human_name: "MacBook Pro Camera".into(),
+                },
+                CameraDescriptor {
+                    backend: "mock-avf".into(),
+                    index: 1,
+                    unique_string: Some("s600-0x143100328f00e6".into()),
+                    human_name: "EMEET SmartCam S600".into(),
+                },
+            ],
+            fail_open_with: None,
+            grab_failures_on_open: 0,
+            open_count: Arc::new(Mutex::new(0)),
+        }
+    }
+}
+
+impl Default for MockBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CameraBackend for MockBackend {
+    fn id(&self) -> &'static str {
+        "mock"
+    }
+
+    fn list(&self) -> Result<Vec<CameraDescriptor>> {
+        Ok(self.descriptors.clone())
+    }
+
+    fn capabilities(&self, _d: &CameraDescriptor) -> Result<Capabilities> {
+        Ok(Capabilities {
+            formats: standard_formats(),
+            controls: standard_controls(),
+        })
+    }
+
+    fn open(
+        &self,
+        _d: &CameraDescriptor,
+        fmt: Option<&FormatRequest>,
+    ) -> Result<Box<dyn CameraSession + Send>> {
+        if let Some(e) = &self.fail_open_with {
+            return Err(e.clone());
+        }
+        *self.open_count.lock().unwrap() += 1;
+        let mut session = MockSession::new_small();
+        session.grab_failures_left = self.grab_failures_on_open;
+        if let Some(f) = fmt {
+            session = MockSession {
+                format: ActiveFormat {
+                    width: f.width.unwrap_or(1920),
+                    height: f.height.unwrap_or(1080),
+                    fps: f.fps.unwrap_or(30.0),
+                    fourcc: f.fourcc.clone().unwrap_or_else(|| "YUY2".into()),
+                },
+                ..MockSession::new_small()
+            };
+        }
+        session.grab_failures_left = self.grab_failures_on_open;
+        Ok(Box::new(session))
+    }
+}

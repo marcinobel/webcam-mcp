@@ -4,6 +4,7 @@
 //! error vocabulary every layer speaks; `pipeline`, `imageio`, `registry`,
 //! `profiles`, `server`, and `tools` build on it.
 
+pub mod audit;
 pub mod backend;
 pub mod config_lock;
 pub mod imageio;

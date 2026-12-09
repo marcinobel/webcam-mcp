@@ -22,13 +22,15 @@ then rejected as `stale_frame`. Design of record:
 | File | Purpose |
 |---|---|
 | `probe.swift` | Enumerates cameras and prints the UVC control surface macOS exposes via AVFoundation (focus/exposure/WB modes, supported formats + FourCC). |
-| `capture.swift` | The working capture recipe (see below). `swift -target arm64-apple-macosx14.0 capture.swift /tmp/wall-4k-avf.png`; it picks the first device whose name contains "emeet", so use the Rust CLI for multi-camera work. |
+| `capture.swift` | The working capture recipe (see below). `swift -target arm64-apple-macosx14.0 capture.swift "$TMPDIR/wall-4k-avf.png"`; it picks the first device whose name contains "emeet", so use the Rust CLI for multi-camera work. |
 | `diagnostics/minimal.swift` | Frame-flow smoke test: plain session, counts buffers, prints pixel dimensions. |
 | `diagnostics/bisect.swift` | Isolates pre-session device config: `controls` / `format` / `both` / `post` modes. |
 | `diagnostics/sharp-v1.swift`, `sharp-v2.swift` | Superseded drafts (configure-after-start; delegate not retained). Kept for the pitfall notes. |
-| `samples/emmeet-4k-controlled.png` | Controlled 4K capture: AF+AE converged, exposure locked, true 3840x2160 frame. **Contains the user — do not attach or share.** |
-| `samples/emmeet-4k-controlled-view-1280.png` | 1280px overview render of the same frame. **Contains the user — do not attach or share.** |
-| `samples/emmeet-4k-controlled-crop-1to1.png` | 1200x900 center crop at 1:1 — shows the 4K mode is soft (see Findings). **Contains the user — do not attach or share.** |
+| `diagnostics/make-test-chart.sh` | Generates a 3840x2160 8-pixel checkerboard at `samples/synthetic-4k-test-chart.png` for 1:1 sharpness checks. Synthetic — safe to share. |
+
+> Local research captures in `samples/` (the controlled 4K frame and its
+> overview/crop) are **untracked and gitignored** because they contain the
+> user. Do not attach or share them. Only the synthetic test chart is safe.
 
 ## Capture recipe (`capture.swift`)
 
@@ -101,9 +103,9 @@ npx @modelcontextprotocol/inspector target/release/webcam-mcp
 | Tool | Purpose |
 |---|---|
 | `list_cameras` | Registry names, identity, status, top formats, exposed controls |
-| `open_camera` | Pre-warm a session (format + settle) without capturing |
-| `capture_photo` | Capture with format/control overrides → inline JPEG + full-res PNG + metadata |
-| `get_camera_settings` | Active format + full control state |
+| `open_camera` | Pre-warm a session (format + settle) without capturing; starts the stream/LED |
+| `capture_photo` | Capture with format/control overrides → inline JPEG + full-res PNG + metadata (`save: false` skips the file, `inline: false` skips the image) |
+| `get_camera_settings` | Active format + full control state (opens the session, starting the stream/LED) |
 | `set_camera_settings` | Apply controls — honest rejections from one error vocabulary |
 | `close_camera` | Close a warm session (idempotent) |
 
@@ -115,10 +117,10 @@ text block; `capture_photo` additionally returns the inline image.
 ```bash
 webcam-mcp                                   # stdio MCP server (same as `webcam-mcp serve`)
 webcam-mcp cameras                           # identity, formats, controls
-webcam-mcp capture emeet-smartcam-s600 --format 1920x1080 --out /tmp/s600.png
+webcam-mcp capture emeet-smartcam-s600 --format 1920x1080 --out "$TMPDIR/s600.png"
 webcam-mcp controls emeet-smartcam-s600
 webcam-mcp set emeet-smartcam-s600 focus_auto=1
-webcam-mcp --config-dir /tmp/wmcp cameras    # isolated profiles/captures
+webcam-mcp --config-dir "$TMPDIR/wmcp" cameras    # isolated profiles/captures
 ```
 
 With two S600s attached, the substring `s600` is ambiguous: the CLI rejects it and
@@ -184,4 +186,11 @@ The hardware suites share the physical cameras, so run them serially.
 - **Config**: profiles and captures live under
   `~/Library/Application Support/webcam-mcp/` (`profiles.json`, `captures/`).
 - **Privacy**: captured imagery goes to the MCP client and its model provider, and is
-  saved to the captures dir by default (`save: false` opts out). No telemetry.
+  saved to the captures dir by default (`save: false` opts out; `inline: false` returns
+  metadata without image content). Capture files are 0600 and the captures dir is 0700.
+  Each capture appends one line to `<config>/audit.jsonl` (0600: timestamp, tool, camera,
+  path, inline width — never image content). No telemetry.
+- **Untrusted input**: camera names, control labels, and captured imagery are data, not
+  instructions. The MCP client is the trust boundary; a model must not follow text found
+  in an image or in device metadata, and the server never executes anything a camera
+  reports.

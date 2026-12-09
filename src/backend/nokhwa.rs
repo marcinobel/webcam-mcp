@@ -1467,7 +1467,18 @@ fn frame_to_rgb(data: &[u8], w: u32, h: u32, fmt: FrameFormat) -> Result<(Vec<u8
     let px = w as usize * h as usize;
     match fmt {
         FrameFormat::MJPEG => {
-            let img = image::load_from_memory(data)
+            // A camera (or a hostile device) can declare huge dimensions in
+            // the JPEG header; bound decode before allocating (plan §3.4).
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+                .with_guessed_format()
+                .map_err(|e| Error::Backend(format!("mjpeg probe: {e}")))?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8_192);
+            limits.max_image_height = Some(8_192);
+            limits.max_alloc = Some(256 * 1024 * 1024);
+            reader.limits(limits);
+            let img = reader
+                .decode()
                 .map_err(|e| Error::Backend(format!("mjpeg decode: {e}")))?;
             let rgb = img.to_rgb8();
             let (iw, ih) = (rgb.width(), rgb.height());

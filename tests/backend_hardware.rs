@@ -117,8 +117,16 @@ fn grab_single_frame() {
     assert_eq!(frame.rgb.len(), (frame.width * frame.height * 3) as usize);
     assert!(frame.rgb.iter().any(|&b| b != 0), "frame is all black");
     let png = webcam_mcp::imageio::encode_png(&frame).expect("encode png");
-    std::fs::write("/tmp/webcam-mcp-proof-s600.png", &png).expect("write png");
-    println!("Wrote /tmp/webcam-mcp-proof-s600.png ({} bytes)", png.len());
+    let proof =
+        std::env::temp_dir().join(format!("webcam-mcp-proof-s600-{}.png", std::process::id()));
+    std::fs::write(&proof, &png).expect("write png");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&proof, std::fs::Permissions::from_mode(0o600));
+    }
+    println!("Wrote {} ({} bytes)", proof.display(), png.len());
+    let _ = std::fs::remove_file(&proof);
     session.close().ok();
 }
 

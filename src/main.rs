@@ -7,6 +7,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
+use webcam_mcp::audit::AuditLog;
 use webcam_mcp::backend::nokhwa::NokhwaBackend;
 use webcam_mcp::backend::{ControlValue, FormatRequest, ValueType};
 use webcam_mcp::config_lock::ConfigLock;
@@ -159,6 +160,7 @@ fn parse_control_value(text: &str, ty: ValueType) -> Result<ControlValue, String
 struct App {
     registry: Arc<Registry>,
     captures: CaptureDir,
+    audit: AuditLog,
     _lock: ConfigLock,
 }
 
@@ -174,6 +176,7 @@ async fn build_app(config_dir: PathBuf) -> Result<App, Box<dyn std::error::Error
     Ok(App {
         registry,
         captures,
+        audit: AuditLog::new(config_dir),
         _lock: lock,
     })
 }
@@ -197,6 +200,7 @@ async fn build_serving_app(config_dir: PathBuf) -> Result<App, Box<dyn std::erro
     Ok(App {
         registry,
         captures,
+        audit: AuditLog::new(config_dir),
         _lock: lock,
     })
 }
@@ -283,10 +287,7 @@ async fn cmd_capture(
 
     let path = match out {
         Some(p) => {
-            if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&p, webcam_mcp::imageio::encode_png(&outcome.frame)?)?;
+            webcam_mcp::imageio::write_png_path(&p, &outcome.frame)?;
             p
         }
         None => {
@@ -426,6 +427,7 @@ async fn run(cli: Cli, config_dir: PathBuf) -> Result<(), Box<dyn std::error::Er
             server::serve_stdio(
                 app.registry,
                 Arc::new(app.captures),
+                Arc::new(app.audit),
                 SettleConfig::default(),
                 backend_source(),
             )

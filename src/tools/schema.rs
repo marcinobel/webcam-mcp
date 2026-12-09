@@ -22,11 +22,51 @@ pub const INLINE_WIDTH_MIN: u32 = 64;
 pub const INLINE_WIDTH_MAX: u32 = 3_840;
 pub const CONTROLS_MAX: usize = 32;
 pub const FORMAT_MAX_DIM: u32 = 16_384;
+pub const FORMAT_MAX_PIXELS: u64 = 8_192 * 8_192;
 pub const FORMAT_FPS_MIN: f64 = 0.1;
 pub const FORMAT_FPS_MAX: f64 = 240.0;
+pub const CAMERA_REF_MAX: usize = 256;
+pub const CONTROL_ID_MAX: usize = 64;
+pub const CONTROL_STRING_MAX: usize = 1_024;
+pub const FOURCC_MAX: usize = 8;
 
 fn invalid(msg: String) -> crate::backend::Error {
     crate::backend::Error::InvalidParam(msg)
+}
+
+fn validate_camera_ref(camera: &str) -> crate::backend::Result<()> {
+    if camera.is_empty() || camera.len() > CAMERA_REF_MAX {
+        return Err(invalid(format!(
+            "camera reference must be 1..={CAMERA_REF_MAX} bytes, got {}",
+            camera.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_controls(controls: &BTreeMap<String, ControlValue>) -> crate::backend::Result<()> {
+    if controls.len() > CONTROLS_MAX {
+        return Err(invalid(format!(
+            "controls map has {} entries; max {CONTROLS_MAX}",
+            controls.len()
+        )));
+    }
+    for (id, value) in controls {
+        if id.is_empty() || id.len() > CONTROL_ID_MAX {
+            return Err(invalid(format!(
+                "control id must be 1..={CONTROL_ID_MAX} bytes, got {id:?}"
+            )));
+        }
+        if let ControlValue::Str(s) = value {
+            if s.len() > CONTROL_STRING_MAX {
+                return Err(invalid(format!(
+                    "control '{id}' string value is {} bytes; max {CONTROL_STRING_MAX}",
+                    s.len()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_format(format: Option<&FormatRequest>) -> crate::backend::Result<()> {
@@ -44,6 +84,21 @@ fn validate_format(format: Option<&FormatRequest>) -> crate::backend::Result<()>
         if !(1..=FORMAT_MAX_DIM).contains(&h) {
             return Err(invalid(format!(
                 "format.height must be in [1, {FORMAT_MAX_DIM}], got {h}"
+            )));
+        }
+    }
+    if let (Some(w), Some(h)) = (f.width, f.height) {
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels > FORMAT_MAX_PIXELS {
+            return Err(invalid(format!(
+                "format {w}x{h} is {pixels} pixels; max {FORMAT_MAX_PIXELS} (8192x8192)"
+            )));
+        }
+    }
+    if let Some(fc) = &f.fourcc {
+        if fc.is_empty() || fc.len() > FOURCC_MAX {
+            return Err(invalid(format!(
+                "format.fourcc must be 1..={FOURCC_MAX} bytes, got {fc:?}"
             )));
         }
     }
@@ -118,6 +173,7 @@ pub struct OpenCameraArgs {
 
 impl OpenCameraArgs {
     pub fn validate(&self) -> crate::backend::Result<()> {
+        validate_camera_ref(&self.camera)?;
         validate_settle(self.settle_ms)?;
         validate_format(self.format.as_ref())
     }
@@ -170,10 +226,15 @@ pub struct CapturePhotoArgs {
     /// Save the full-resolution PNG under <config>/captures (default true).
     #[serde(default)]
     pub save: Option<bool>,
+    /// Include the inline JPEG in the response (default true). False returns
+    /// metadata only; `save:false` separately stops the disk write.
+    #[serde(default)]
+    pub inline: Option<bool>,
 }
 
 impl CapturePhotoArgs {
     pub fn validate(&self) -> crate::backend::Result<()> {
+        validate_camera_ref(&self.camera)?;
         validate_settle(self.settle_ms)?;
         validate_format(self.format.as_ref())?;
         if let Some(w) = self.max_inline_width {
@@ -184,12 +245,7 @@ impl CapturePhotoArgs {
             }
         }
         if let Some(c) = &self.controls {
-            if c.len() > CONTROLS_MAX {
-                return Err(invalid(format!(
-                    "controls map has {} entries; max {CONTROLS_MAX}",
-                    c.len()
-                )));
-            }
+            validate_controls(c)?;
         }
         Ok(())
     }
@@ -208,6 +264,10 @@ impl CapturePhotoArgs {
 
     pub fn effective_save(&self) -> bool {
         self.save.unwrap_or(true)
+    }
+
+    pub fn effective_inline(&self) -> bool {
+        self.inline.unwrap_or(true)
     }
 }
 
@@ -242,6 +302,7 @@ pub struct CapturePhotoOutput {
     pub controls_rejected: Vec<RejectedControl>,
     /// Persisted profile controls rejected when the session was opened.
     pub apply_errors: Vec<ControlRejection>,
+    /// Inline JPEG width; 0 when `inline` was false.
     pub inline_width: u32,
     /// RFC 3339 UTC capture timestamp.
     pub timestamp: String,
@@ -257,6 +318,12 @@ pub struct CapturePhotoOutput {
 pub struct GetCameraSettingsArgs {
     /// Camera reference: registry name, unique id, human-name substring, or index.
     pub camera: String,
+}
+
+impl GetCameraSettingsArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        validate_camera_ref(&self.camera)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -294,16 +361,11 @@ pub struct SetCameraSettingsArgs {
 
 impl SetCameraSettingsArgs {
     pub fn validate(&self) -> crate::backend::Result<()> {
+        validate_camera_ref(&self.camera)?;
         if self.controls.is_empty() {
             return Err(invalid("controls must not be empty".into()));
         }
-        if self.controls.len() > CONTROLS_MAX {
-            return Err(invalid(format!(
-                "controls map has {} entries; max {CONTROLS_MAX}",
-                self.controls.len()
-            )));
-        }
-        Ok(())
+        validate_controls(&self.controls)
     }
 }
 
@@ -321,6 +383,12 @@ pub struct SetCameraSettingsOutput {
 pub struct CloseCameraArgs {
     /// Camera reference: registry name, unique id, human-name substring, or index.
     pub camera: String,
+}
+
+impl CloseCameraArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        validate_camera_ref(&self.camera)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -379,6 +447,7 @@ mod tests {
         assert_eq!(base.effective_max_inline_width(), INLINE_WIDTH_DEFAULT);
         assert!(base.effective_lock_exposure());
         assert!(base.effective_save());
+        assert!(base.effective_inline());
 
         let mut bad = base.clone();
         bad.settle_ms = Some(SETTLE_MS_MAX + 1);
@@ -398,6 +467,54 @@ mod tests {
                 .collect(),
         );
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn bounds_reject_oversized_inputs() {
+        let long_camera = "x".repeat(CAMERA_REF_MAX + 1);
+        let bad: CapturePhotoArgs =
+            serde_json::from_value(serde_json::json!({"camera": long_camera})).unwrap();
+        assert!(bad.validate().is_err(), "camera ref over the cap");
+
+        let mut args: CapturePhotoArgs =
+            serde_json::from_value(serde_json::json!({"camera": "s600"})).unwrap();
+        args.format = Some(FormatRequest {
+            width: Some(8_193),
+            height: Some(8_193),
+            fps: None,
+            fourcc: None,
+        });
+        assert!(args.validate().is_err(), "8193x8193 exceeds the pixel cap");
+
+        args.format = Some(FormatRequest {
+            width: Some(8_192),
+            height: Some(8_192),
+            fps: None,
+            fourcc: None,
+        });
+        assert!(args.validate().is_ok(), "8192x8192 is the documented cap");
+
+        args.format = Some(FormatRequest {
+            width: Some(640),
+            height: Some(480),
+            fps: None,
+            fourcc: Some("TOOLONGFOURCC".into()),
+        });
+        assert!(args.validate().is_err(), "fourcc over 8 bytes");
+
+        args.format = None;
+        let mut controls = BTreeMap::new();
+        controls.insert("x".repeat(CONTROL_ID_MAX + 1), ControlValue::Int(1));
+        args.controls = Some(controls);
+        assert!(args.validate().is_err(), "control id over the cap");
+
+        let mut controls = BTreeMap::new();
+        controls.insert(
+            "label".into(),
+            ControlValue::Str("x".repeat(CONTROL_STRING_MAX + 1)),
+        );
+        args.controls = Some(controls);
+        assert!(args.validate().is_err(), "string value over the cap");
     }
 
     #[test]

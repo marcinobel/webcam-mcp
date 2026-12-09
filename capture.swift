@@ -5,7 +5,7 @@ import ImageIO
 import Foundation
 
 let args = CommandLine.arguments
-let outPath = args.count > 1 ? args[1] : "/tmp/wall-4k-avf.png"
+let outPath = args.count > 1 ? args[1] : NSTemporaryDirectory() + "wall-4k-avf.png"
 
 guard let dev = AVCaptureDevice.DiscoverySession(
     deviceTypes: [.external, .builtInWideAngleCamera],
@@ -32,6 +32,7 @@ final class Grabber: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let dest = CGImageDestinationCreateWithURL(url, "public.png" as CFString, 1, nil) else { print("no dest"); exit(1) }
         CGImageDestinationAddImage(dest, cg, nil)
         CGImageDestinationFinalize(dest)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outPath)
         print("saved \(cg.width)x\(cg.height) -> \(outPath)")
         exit(0)
     }

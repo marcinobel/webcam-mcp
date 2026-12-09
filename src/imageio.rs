@@ -76,21 +76,18 @@ impl CaptureDir {
     /// Write a full-resolution PNG. `stem` is a file-stem only — separators,
     /// `..`, and leading dots are rejected (`invalid_param`). The write goes
     /// through a temp file + rename so a pre-existing symlink at the target
-    /// name is replaced, not followed (confinement, plan §6).
+    /// name is replaced, not followed (confinement, plan §6). The directory is
+    /// 0700 and the file 0600 (plan §3.1).
     pub fn write_png(&self, frame: &Frame, stem: &str) -> Result<PathBuf> {
         validate_stem(stem)?;
-        std::fs::create_dir_all(&self.root).map_err(|e| {
-            Error::Backend(format!("create captures dir {}: {e}", self.root.display()))
-        })?;
+        create_private_dir(&self.root)?;
         let root = std::fs::canonicalize(&self.root)
             .map_err(|e| Error::Backend(format!("canonicalize {}: {e}", self.root.display())))?;
         let bytes = encode_png(frame)?;
         // `create_new` refuses to follow a pre-existing symlink at the temp
         // path; the pid suffix avoids collisions between concurrent writers.
         let tmp = root.join(format!(".{stem}.{}.png.tmp", std::process::id()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut file = private_file(true)
             .open(&tmp)
             .map_err(|e| Error::Backend(format!("create {}: {e}", tmp.display())))?;
         use std::io::Write;
@@ -102,6 +99,62 @@ impl CaptureDir {
             .map_err(|e| Error::Backend(format!("rename {}: {e}", final_path.display())))?;
         Ok(final_path)
     }
+}
+
+/// Create `dir` (and missing parents) with mode 0700 and enforce it on the
+/// final directory even when it already existed.
+fn create_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| Error::Backend(format!("create captures dir {}: {e}", dir.display())))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| Error::Backend(format!("set permissions on {}: {e}", dir.display())))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+        .map_err(|e| Error::Backend(format!("create captures dir {}: {e}", dir.display())))?;
+    Ok(())
+}
+
+fn private_file(create_new: bool) -> std::fs::OpenOptions {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts
+}
+
+/// Write a PNG at an explicit path (CLI `--out`) with 0600. Parent directories
+/// are created normally; only the file is private.
+pub fn write_png_path(path: &Path, frame: &Frame) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Error::Backend(format!("create directory {}: {e}", parent.display()))
+            })?;
+        }
+    }
+    let bytes = encode_png(frame)?;
+    use std::io::Write;
+    let mut file = private_file(false)
+        .open(path)
+        .map_err(|e| Error::Backend(format!("create {}: {e}", path.display())))?;
+    file.write_all(&bytes)
+        .map_err(|e| Error::Backend(format!("write {}: {e}", path.display())))?;
+    Ok(())
 }
 
 fn validate_stem(stem: &str) -> Result<()> {
@@ -175,6 +228,27 @@ mod tests {
         assert!(!dir.exists(), "constructing CaptureDir must not touch disk");
         let p = cd.write_png(&frame(8, 8), "lazy").unwrap();
         assert!(p.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_dir_and_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cd = CaptureDir::new(dir.clone()).unwrap();
+        let p = cd.write_png(&frame(8, 8), "private").unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "captures dir must be 0700"
+        );
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "capture file must be 0600"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

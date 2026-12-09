@@ -8,6 +8,7 @@
 //!   carrying `{error: {code, message}}` — the single §4 vocabulary.
 //! - stdout is the MCP stdio channel: `tracing` goes to stderr only.
 
+use crate::audit::{AuditLog, CaptureAudit};
 use crate::backend::Error;
 use crate::imageio::CaptureDir;
 use crate::pipeline::{self, CaptureRequest, SettleConfig};
@@ -27,6 +28,7 @@ use std::sync::Arc;
 pub struct WebcamServer {
     registry: Arc<Registry>,
     captures: Arc<CaptureDir>,
+    audit: Arc<AuditLog>,
     settle: SettleConfig,
     /// Backend provenance for capture metadata, e.g. "nokhwa-avf".
     source: String,
@@ -36,12 +38,14 @@ impl WebcamServer {
     pub fn new(
         registry: Arc<Registry>,
         captures: Arc<CaptureDir>,
+        audit: Arc<AuditLog>,
         settle: SettleConfig,
         source: impl Into<String>,
     ) -> Self {
         Self {
             registry,
             captures,
+            audit,
             settle,
             source: source.into(),
         }
@@ -178,7 +182,7 @@ impl WebcamServer {
 
     #[tool(
         name = "open_camera",
-        description = "Pre-warm a camera session without capturing: applies an optional format, converges for settle_ms, and returns the actual format + current controls.",
+        description = "Pre-warm a camera session without capturing: applies an optional format, converges for settle_ms, and returns the actual format + current controls. Starts the camera stream (and its LED).",
         output_schema = schema_arc::<OpenCameraOutput>()
     )]
     async fn open_camera(&self, Parameters(args): Parameters<OpenCameraArgs>) -> CallToolResult {
@@ -270,6 +274,7 @@ impl WebcamServer {
         };
         let max_inline = args.effective_max_inline_width();
         let save = args.effective_save();
+        let inline = args.effective_inline();
         let persist = args.persist_controls;
         let requested_controls = req.controls.clone();
 
@@ -313,7 +318,11 @@ impl WebcamServer {
         let captures = self.captures.clone();
         let name = summary.name.clone();
         let encoded = tokio::task::spawn_blocking(move || {
-            let (jpeg, inline_width) = crate::imageio::encode_jpeg_inline(&frame, max_inline)?;
+            let (jpeg, inline_width) = if inline {
+                crate::imageio::encode_jpeg_inline(&frame, max_inline)?
+            } else {
+                (Vec::new(), 0)
+            };
             let file_path = if save {
                 let stem = format!(
                     "{}_{}",
@@ -334,6 +343,13 @@ impl WebcamServer {
         };
 
         let apply_errors = self.registry.take_apply_errors(&summary.name);
+        self.audit.append(&CaptureAudit {
+            timestamp: captured_at.to_rfc3339(),
+            tool: "capture_photo",
+            camera: &summary.name,
+            file_path: file_path.as_deref(),
+            inline_width,
+        });
         let out = CapturePhotoOutput {
             camera: summary.name,
             file_path,
@@ -361,25 +377,30 @@ impl WebcamServer {
         };
         let mut result = ok_json(out);
         // Image first so the model sees it before the metadata block.
-        result.content.insert(
-            0,
-            ContentBlock::image(
-                base64::engine::general_purpose::STANDARD.encode(&jpeg),
-                "image/jpeg",
-            ),
-        );
+        if inline {
+            result.content.insert(
+                0,
+                ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(&jpeg),
+                    "image/jpeg",
+                ),
+            );
+        }
         result
     }
 
     #[tool(
         name = "get_camera_settings",
-        description = "Report a camera's active format and full control state, including persisted controls the camera no longer exposes.",
+        description = "Report a camera's active format and full control state, including persisted controls the camera no longer exposes. Opens the session if needed, which starts the camera stream (and its LED).",
         output_schema = schema_arc::<GetCameraSettingsOutput>()
     )]
     async fn get_camera_settings(
         &self,
         Parameters(args): Parameters<GetCameraSettingsArgs>,
     ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
         if let Err(e) = self.ensure_ready().await {
             return tool_error(&e);
         }
@@ -482,6 +503,9 @@ impl WebcamServer {
         output_schema = schema_arc::<CloseCameraOutput>()
     )]
     async fn close_camera(&self, Parameters(args): Parameters<CloseCameraArgs>) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
         if let Err(e) = self.ensure_ready().await {
             return tool_error(&e);
         }
@@ -510,10 +534,11 @@ impl ServerHandler for WebcamServer {}
 pub async fn serve_stdio(
     registry: Arc<Registry>,
     captures: Arc<CaptureDir>,
+    audit: Arc<AuditLog>,
     settle: SettleConfig,
     source: impl Into<String>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let server = WebcamServer::new(registry, captures, settle, source);
+    let server = WebcamServer::new(registry, captures, audit, settle, source);
     let service = server.serve(rmcp::transport::io::stdio()).await?;
     service.waiting().await?;
     Ok(())
@@ -544,13 +569,14 @@ mod tests {
         ));
         registry.refresh().await.unwrap();
         let captures = Arc::new(CaptureDir::new(dir.join("captures")).unwrap());
+        let audit = Arc::new(AuditLog::new(dir));
         let settle = SettleConfig {
             settle_ms: 50,
             lock_delay_ms: 0,
             ..Default::default()
         };
         (
-            WebcamServer::new(registry, captures, settle, "mock"),
+            WebcamServer::new(registry, captures, audit, settle, "mock"),
             backend,
         )
     }
@@ -565,6 +591,7 @@ mod tests {
             settle_ms: Some(50),
             max_inline_width: Some(64),
             save: Some(true),
+            inline: None,
         }
     }
 
@@ -612,7 +639,8 @@ mod tests {
         ));
         registry.refresh().await.unwrap();
         let captures = Arc::new(CaptureDir::new(dir.join("captures")).unwrap());
-        let server = WebcamServer::new(registry, captures, SettleConfig::default(), "mock");
+        let audit = Arc::new(AuditLog::new(dir));
+        let server = WebcamServer::new(registry, captures, audit, SettleConfig::default(), "mock");
 
         let result = server.list_cameras(Parameters(ListCamerasArgs {})).await;
         let structured = result.structured_content.expect("structuredContent");
@@ -689,6 +717,34 @@ mod tests {
         assert!(path.ends_with(".png"));
         assert!(std::path::Path::new(path).exists());
         assert_eq!(structured["saved"], true);
+    }
+
+    #[tokio::test]
+    async fn capture_photo_inline_false_returns_metadata_only_and_audits() {
+        let (server, _) = server("capture-no-inline").await;
+        let mut args = capture_args("s600");
+        args.inline = Some(false);
+        args.save = Some(false);
+        let result = server.capture_photo(Parameters(args)).await;
+        assert_eq!(result.is_error, Some(false));
+        assert!(
+            result
+                .content
+                .iter()
+                .all(|c| !matches!(c, ContentBlock::Image(_))),
+            "inline:false must not return an image block"
+        );
+        let structured = result.structured_content.expect("structuredContent");
+        assert_eq!(structured["saved"], false);
+        assert!(structured["file_path"].is_null());
+        assert_eq!(structured["inline_width"], 0);
+
+        let audit = std::fs::read_to_string(server.audit.path()).expect("audit log");
+        let line: serde_json::Value = serde_json::from_str(audit.lines().next().unwrap()).unwrap();
+        assert_eq!(line["tool"], "capture_photo");
+        assert_eq!(line["camera"], "emeet-smartcam-s600");
+        assert_eq!(line["inline_width"], 0);
+        assert!(line.get("file_path").is_none(), "no file was written");
     }
 
     #[tokio::test]

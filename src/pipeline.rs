@@ -67,16 +67,6 @@ fn is_settle_affecting(id: &str) -> bool {
         || id.starts_with("exposure")
 }
 
-fn format_matches(req: &FormatRequest, current: &ActiveFormat) -> bool {
-    req.width.map_or(true, |w| w == current.width)
-        && req.height.map_or(true, |h| h == current.height)
-        && req.fps.map_or(true, |f| (f - current.fps).abs() < 0.5)
-        && req
-            .fourcc
-            .as_ref()
-            .map_or(true, |fc| fc.eq_ignore_ascii_case(&current.fourcc))
-}
-
 /// Convergence discard loop (plan §7 step 1). Returns actual elapsed ms.
 fn settle_discard(
     session: &mut dyn CameraSession,
@@ -87,7 +77,10 @@ fn settle_discard(
     let target = Duration::from_millis(settle_ms);
     let mut retries_left = max_retries;
     let mut iterations: u32 = 0;
-    while start.elapsed() < target && iterations < 1000 {
+    // The wall clock is the real bound; the cap only guards against a source
+    // that spins without blocking (5 ms pacing × 100k ≈ 8 min, above the
+    // schema's 30 s maximum settle).
+    while start.elapsed() < target && iterations < 100_000 {
         iterations += 1;
         let iter_start = Instant::now();
         let mut failed = false;
@@ -154,9 +147,8 @@ pub fn run_capture(
     cfg: &SettleConfig,
 ) -> Result<CaptureOutcome> {
     // 1. Format first — a format change forces the cold path.
-    let current = session.active_format()?;
     let format_changed = match &req.format {
-        Some(f) if !format_matches(f, &current) => {
+        Some(f) if !session.format_satisfied(f)? => {
             session.set_format(f)?;
             true
         }
@@ -190,18 +182,27 @@ pub fn run_capture(
         if req.lock_exposure {
             (exposure_locked, exposure_lock_reason) = try_lock_exposure(session)?;
         }
-        // Freshness without PTS: discard one frame, keep the next (~50 ms apart).
+        // Freshness without PTS: flush the queued frame, wait one frame
+        // interval plus a margin, flush again (frames queued during the wait),
+        // then keep the next frame — at most one frame interval old.
         grab_with_retries(session, cfg)?;
+        let t0 = Instant::now();
         std::thread::sleep(Duration::from_millis(50));
-        settle_ms_used = 50;
+        settle_ms_used = t0.elapsed().as_millis() as u64;
+        grab_with_retries(session, cfg)?;
         grab_with_retries(session, cfg)?
     } else {
-        // Cold path: converge → lock → post-lock delay → grab.
-        settle_ms_used = settle_discard(session, cfg.settle_ms, cfg.max_grab_retries)?;
+        // Cold path: converge → lock → post-lock delay → fresh grab. The
+        // post-lock sleep lets stale frames queue up, so flush once before
+        // taking the shot.
+        let t0 = Instant::now();
+        settle_discard(session, cfg.settle_ms, cfg.max_grab_retries)?;
         if req.lock_exposure {
             (exposure_locked, exposure_lock_reason) = try_lock_exposure(session)?;
         }
         std::thread::sleep(Duration::from_millis(cfg.lock_delay_ms));
+        settle_ms_used = t0.elapsed().as_millis() as u64;
+        grab_with_retries(session, cfg)?;
         grab_with_retries(session, cfg)?
     };
 

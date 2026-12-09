@@ -15,7 +15,7 @@ use crate::backend::{
     Error, Result,
 };
 use crate::profiles::{Profile, Profiles};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -42,6 +42,7 @@ impl RegistryConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum CameraStatus {
     Open,
     Closed,
@@ -96,6 +97,9 @@ struct State {
     sessions: HashMap<String, SessionEntry>,
     busy: HashSet<String>,
     in_flight: usize,
+    /// Enumeration was refused by macOS TCC. Keep the server alive and let
+    /// each tool answer with `tcc_denied` instead of exiting at startup.
+    tcc_denied: bool,
 }
 
 pub struct Registry {
@@ -120,12 +124,27 @@ impl Registry {
     /// Call once at startup (and on explicit refresh).
     pub async fn refresh(&self) -> Result<()> {
         let backend = self.backend.clone();
-        let descriptors = tokio::task::spawn_blocking(move || backend.list())
+        let enumerated = tokio::task::spawn_blocking(move || backend.list())
             .await
-            .map_err(|e| Error::Backend(format!("enumerate task: {e}")))??;
+            .map_err(|e| Error::Backend(format!("enumerate task: {e}")))?;
+        let descriptors = match enumerated {
+            Ok(d) => d,
+            Err(e @ Error::TccDenied) => {
+                // Keep serving: tools answer `tcc_denied` until permission is
+                // granted and the process restarts (plan §8/§11).
+                let mut state = self.state.lock().await;
+                state.cameras.clear();
+                state.sessions.clear();
+                state.tcc_denied = true;
+                tracing::warn!(error = %e, "camera enumeration denied by TCC; serving tcc_denied errors");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
 
         let mut profiles = self.profiles.lock().await;
         let mut state = self.state.lock().await;
+        state.tcc_denied = false;
         let mut profiles_changed = false;
 
         // Match each descriptor to a persisted profile: unique string first,
@@ -311,22 +330,27 @@ impl Registry {
         };
         let descriptor = entry.descriptor.clone();
 
-        let result: Result<(T, Option<Box<dyn CameraSession + Send>>)> =
-            tokio::task::spawn_blocking(move || {
-                let mut session = match session {
-                    Some(s) => s,
-                    None => open_session(backend.as_ref(), &descriptor, profile.as_ref())?,
-                };
-                match f(session.as_mut(), warm) {
-                    Ok(value) => Ok((value, Some(session))),
-                    Err(e) => {
-                        let _ = session.close();
-                        Err(e)
-                    }
+        let joined = tokio::task::spawn_blocking(move || {
+            let mut session = match session {
+                Some(s) => s,
+                None => open_session(backend.as_ref(), &descriptor, profile.as_ref())?,
+            };
+            match f(session.as_mut(), warm) {
+                Ok(value) => Ok((value, Some(session))),
+                Err(e) => {
+                    let _ = session.close();
+                    Err(e)
                 }
-            })
-            .await
-            .map_err(|e| Error::Backend(format!("capture task panicked: {e}")))?;
+            }
+        })
+        .await;
+
+        // A panic must still release the reservation: otherwise the camera is
+        // wedged in `busy` and the global in-flight slot leaks forever.
+        let result: Result<(T, Option<Box<dyn CameraSession + Send>>)> = match joined {
+            Ok(result) => result,
+            Err(e) => Err(Error::Backend(format!("capture task panicked: {e}"))),
+        };
 
         let mut evicted: Option<Box<dyn CameraSession + Send>> = None;
         let out = {
@@ -438,19 +462,42 @@ impl Registry {
 
         if persist && !outcome.applied.is_empty() {
             let name = self.resolve(reference).await?.name;
-            let mut profiles = self.profiles.lock().await;
-            if let Some(p) = profiles.get_mut(&name) {
-                for change in &outcome.applied {
-                    p.controls.insert(change.id.clone(), change.new.clone());
-                }
-                let snapshot = (*profiles).clone();
-                drop(profiles);
-                if let Err(e) = snapshot.save(&self.cfg.config_dir) {
-                    tracing::warn!(error = %e, "could not persist control values");
-                }
-            }
+            let values: Vec<(String, ControlValue)> = outcome
+                .applied
+                .iter()
+                .map(|c| (c.id.clone(), c.new.clone()))
+                .collect();
+            self.persist_controls(&name, &values).await;
         }
         Ok(outcome)
+    }
+
+    /// Persist already-applied control values to `profiles.json` (best effort).
+    /// Shared by `set_camera_settings(persist)` and `capture_photo(persist_controls)`.
+    pub async fn persist_controls(&self, name: &str, controls: &[(String, ControlValue)]) {
+        if controls.is_empty() {
+            return;
+        }
+        let mut profiles = self.profiles.lock().await;
+        if let Some(p) = profiles.get_mut(name) {
+            for (id, value) in controls {
+                p.controls.insert(id.clone(), value.clone());
+            }
+            let snapshot = (*profiles).clone();
+            drop(profiles);
+            if let Err(e) = snapshot.save(&self.cfg.config_dir) {
+                tracing::warn!(error = %e, "could not persist control values");
+            }
+        }
+    }
+
+    /// Persisted control values for a camera (empty when none are stored).
+    pub async fn profile_controls(&self, name: &str) -> BTreeMap<String, ControlValue> {
+        let profiles = self.profiles.lock().await;
+        profiles
+            .get(name)
+            .map(|p| p.controls.clone())
+            .unwrap_or_default()
     }
 
     /// Close a camera's warm session. Idempotent: closing a non-open camera
@@ -485,6 +532,9 @@ impl Registry {
         if reference.is_empty() {
             return Err(Error::InvalidParam("empty camera reference".into()));
         }
+        if state.tcc_denied {
+            return Err(Error::TccDenied);
+        }
         if let Some(e) = state
             .cameras
             .iter()
@@ -499,6 +549,17 @@ impl Registry {
                 .is_some_and(|u| u.eq_ignore_ascii_case(reference))
         }) {
             return Ok(e);
+        }
+        // Numeric references are indices, tried before the human-name substring
+        // match so `"0"` cannot be shadowed by a name containing a zero.
+        if let Ok(idx) = reference.parse::<u32>() {
+            if let Some(e) = state
+                .cameras
+                .iter()
+                .find(|c| c.present && c.descriptor.index == idx)
+            {
+                return Ok(e);
+            }
         }
         let lower = reference.to_lowercase();
         let hits: Vec<&CameraEntry> = state
@@ -515,15 +576,6 @@ impl Registry {
                     "camera reference '{reference}' is ambiguous; candidates: {}",
                     names.join(", ")
                 )));
-            }
-        }
-        if let Ok(idx) = reference.parse::<u32>() {
-            if let Some(e) = state
-                .cameras
-                .iter()
-                .find(|c| c.present && c.descriptor.index == idx)
-            {
-                return Ok(e);
             }
         }
         Err(Error::NotFound(reference.to_string()))

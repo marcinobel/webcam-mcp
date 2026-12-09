@@ -186,6 +186,40 @@ pub struct Frame {
     pub timestamp: Option<Instant>,
 }
 
+/// Canonical FourCC for comparisons: requests accept the common aliases
+/// (`MJPG`, `YUY2`) while devices report the canonical form (`MJPEG`, `YUYV`).
+fn canonical_fourcc(s: &str) -> String {
+    match s.to_ascii_uppercase().as_str() {
+        "MJPG" | "MJPEG" => "MJPEG".into(),
+        "YUY2" | "YUYV" => "YUYV".into(),
+        "GRAY" | "GREY" => "GRAY".into(),
+        other => other.to_string(),
+    }
+}
+
+/// True when a format request is already satisfied by the active format.
+///
+/// Used by the pipeline's warm check: a repeated request must not force a
+/// rebuild just because the device promoted the frame rate or reports a
+/// canonical FourCC. Fields left `None` are wildcards.
+pub fn format_request_matches(req: &FormatRequest, current: &ActiveFormat) -> bool {
+    req.width.is_none_or(|w| w == current.width)
+        && req.height.is_none_or(|h| h == current.height)
+        && req.fps.is_none_or(|f| (f - current.fps).abs() < 0.5)
+        && req
+            .fourcc
+            .as_ref()
+            .is_none_or(|fc| canonical_fourcc(fc) == canonical_fourcc(&current.fourcc))
+}
+
+/// True when two requests describe the same format constraints.
+pub fn format_requests_equal(a: &FormatRequest, b: &FormatRequest) -> bool {
+    a.width == b.width
+        && a.height == b.height
+        && a.fps.map(f64::to_bits) == b.fps.map(f64::to_bits)
+        && a.fourcc.as_deref().map(canonical_fourcc) == b.fourcc.as_deref().map(canonical_fourcc)
+}
+
 pub trait CameraBackend: Send + Sync {
     fn id(&self) -> &'static str;
     fn list(&self) -> Result<Vec<CameraDescriptor>>;
@@ -200,13 +234,19 @@ pub trait CameraBackend: Send + Sync {
 /// An open camera session. `Send` (not `Sync`): ownership transfers into
 /// `spawn_blocking` for the duration of a capture (plan §5 execution model).
 pub trait CameraSession: Send {
-    fn active_format(&self) -> Result<ActiveFormat>;
+    fn active_format(&mut self) -> Result<ActiveFormat>;
     fn controls(&self) -> Result<Vec<ControlDescriptor>>;
     /// Validate type + range against the advertised descriptor; reject honestly
     /// with the §4 error enum — never emulate silently (plan §6).
     fn set_control(&mut self, id: &str, value: ControlValue) -> Result<()>;
     /// Apply a format request and report what the device actually settled on.
     fn set_format(&mut self, f: &FormatRequest) -> Result<ActiveFormat>;
+    /// True when this session already satisfies `f`, so a capture may take the
+    /// warm path. Backends override this when they remember the applied request
+    /// (the device may promote fps or report a canonical FourCC).
+    fn format_satisfied(&mut self, f: &FormatRequest) -> Result<bool> {
+        Ok(format_request_matches(f, &self.active_format()?))
+    }
     /// Blocking grab. The pipeline (plan §7) owns retry/deadline policy around
     /// this call; implementations may do minimal per-call retries.
     fn grab(&mut self) -> Result<Frame>;

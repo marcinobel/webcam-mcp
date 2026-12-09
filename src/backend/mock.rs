@@ -131,7 +131,7 @@ impl MockSession {
 }
 
 impl CameraSession for MockSession {
-    fn active_format(&self) -> Result<ActiveFormat> {
+    fn active_format(&mut self) -> Result<ActiveFormat> {
         Ok(self.format.clone())
     }
 

@@ -1,9 +1,560 @@
-//! rmcp server wiring (plan §3, §6) — implemented by the server workstream.
+//! rmcp server wiring (plan §3, §6, §8) — the six MCP tools.
 //!
-//! - `#[tool_router]`/`#[tool_handler]` + `ServerHandler`; all rmcp types stay
-//!   isolated in this module and `tools/` (plan §11).
-//! - Every tool declares `outputSchema` and returns `structuredContent` with a
-//!   mirrored JSON text block; `capture_photo` adds an inline `ImageContent`.
-//! - Map `backend::Error` → MCP errors via `Error::code()` — single vocabulary.
+//! - `#[tool_router]`/`#[tool_handler]`; all rmcp types stay isolated here.
+//! - Every tool declares an `outputSchema` (from `tools::schema`) and returns
+//!   `structuredContent` with a mirrored text block; `capture_photo` adds the
+//!   inline image.
+//! - Device failures come back as `structuredContent` with `is_error: true`
+//!   carrying `{error: {code, message}}` — the single §4 vocabulary.
 //! - stdout is the MCP stdio channel: `tracing` goes to stderr only.
-//! - Startup calls `nokhwa_initialize()` (plan §3/§10).
+
+use crate::backend::Error;
+use crate::imageio::CaptureDir;
+use crate::pipeline::{self, CaptureRequest, SettleConfig};
+use crate::registry::{CameraStatus, Registry};
+use crate::tools::schema::{
+    CameraInfo, CapturePhotoArgs, CapturePhotoOutput, CloseCameraArgs, CloseCameraOutput,
+    GetCameraSettingsArgs, GetCameraSettingsOutput, ListCamerasArgs, ListCamerasOutput,
+    OpenCameraArgs, OpenCameraOutput, RejectedControl, SetCameraSettingsArgs,
+    SetCameraSettingsOutput, UnsupportedControl,
+};
+use base64::Engine;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
+use std::sync::Arc;
+
+pub struct WebcamServer {
+    registry: Arc<Registry>,
+    captures: Arc<CaptureDir>,
+    settle: SettleConfig,
+    /// Backend provenance for capture metadata, e.g. "nokhwa-avf".
+    source: String,
+}
+
+impl WebcamServer {
+    pub fn new(
+        registry: Arc<Registry>,
+        captures: Arc<CaptureDir>,
+        settle: SettleConfig,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            registry,
+            captures,
+            settle,
+            source: source.into(),
+        }
+    }
+}
+
+fn schema_arc<T: schemars::JsonSchema>() -> Arc<serde_json::Map<String, serde_json::Value>> {
+    let schema = schemars::schema_for!(T);
+    let value = serde_json::to_value(schema).expect("schema serializes");
+    Arc::new(value.as_object().expect("schema is an object").clone())
+}
+
+fn ok_json<T: serde::Serialize>(value: T) -> CallToolResult {
+    CallToolResult::structured(serde_json::to_value(value).expect("serializable output"))
+}
+
+fn tool_error(e: &Error) -> CallToolResult {
+    CallToolResult::structured_error(serde_json::json!({
+        "error": { "code": e.code(), "message": e.to_string() }
+    }))
+}
+
+#[tool_router]
+impl WebcamServer {
+    #[tool(
+        name = "list_cameras",
+        description = "List cameras known to the server: registry name, identity, status, top formats (pixel-count desc, cap 8), and exposed control ids.",
+        output_schema = schema_arc::<ListCamerasOutput>()
+    )]
+    async fn list_cameras(&self, Parameters(_args): Parameters<ListCamerasArgs>) -> CallToolResult {
+        let summaries = self.registry.list().await;
+        let mut cameras = Vec::with_capacity(summaries.len());
+        for s in summaries {
+            let (formats_top, controls_supported) = if s.status == CameraStatus::Offline {
+                (Vec::new(), Vec::new())
+            } else {
+                match self.registry.capabilities(&s.name).await {
+                    Ok(caps) => {
+                        let mut formats = caps.formats.clone();
+                        formats
+                            .sort_by_key(|f| std::cmp::Reverse(f.width as u64 * f.height as u64));
+                        formats.truncate(8);
+                        let controls = caps.controls.iter().map(|c| c.id.clone()).collect();
+                        (formats, controls)
+                    }
+                    Err(e) => {
+                        tracing::warn!(camera = %s.name, error = %e, "capabilities probe failed");
+                        (Vec::new(), Vec::new())
+                    }
+                }
+            };
+            let notes = if s.unique_string.is_none() {
+                Some("no unique id reported; identity bound by name + last index".into())
+            } else {
+                None
+            };
+            cameras.push(CameraInfo {
+                name: s.name,
+                human_name: s.human_name,
+                backend: s.backend,
+                unique_string: s.unique_string,
+                index: s.index,
+                status: s.status,
+                formats_top,
+                controls_supported,
+                notes,
+            });
+        }
+        ok_json(ListCamerasOutput { cameras })
+    }
+
+    #[tool(
+        name = "open_camera",
+        description = "Pre-warm a camera session without capturing: applies an optional format, converges for settle_ms, and returns the actual format + current controls.",
+        output_schema = schema_arc::<OpenCameraOutput>()
+    )]
+    async fn open_camera(&self, Parameters(args): Parameters<OpenCameraArgs>) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        let summary = match self.registry.resolve(&args.camera).await {
+            Ok(s) => s,
+            Err(e) => return tool_error(&e),
+        };
+        let settle_ms = args.effective_settle_ms();
+        let format = args.format.clone();
+        let result = self
+            .registry
+            .capture(&summary.name, move |session, warm| {
+                let mut rebuilt = false;
+                if let Some(f) = &format {
+                    if !session.format_satisfied(f)? {
+                        session.set_format(f)?;
+                        rebuilt = true;
+                    }
+                }
+                // A format rebuild invalidates the settled state, so it is a
+                // cold pre-warm even when the session object was warm.
+                let still_warm = warm && !rebuilt;
+                let used = if still_warm {
+                    0
+                } else {
+                    pipeline::settle_only(session, settle_ms)?
+                };
+                let actual = session.active_format()?;
+                let controls = session.controls()?;
+                Ok((actual, controls, used, still_warm))
+            })
+            .await;
+        match result {
+            Ok(((actual_format, controls_current, settle_ms_used, warm), _)) => {
+                ok_json(OpenCameraOutput {
+                    name: summary.name,
+                    actual_format,
+                    settle_ms_used,
+                    warm,
+                    controls_current,
+                })
+            }
+            Err(e) => tool_error(&e),
+        }
+    }
+
+    #[tool(
+        name = "capture_photo",
+        description = "Capture one still: optional format/control overrides, settle + exposure lock, inline JPEG plus full-resolution PNG and quality metadata.",
+        output_schema = schema_arc::<CapturePhotoOutput>()
+    )]
+    async fn capture_photo(
+        &self,
+        Parameters(args): Parameters<CapturePhotoArgs>,
+    ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        let summary = match self.registry.resolve(&args.camera).await {
+            Ok(s) => s,
+            Err(e) => return tool_error(&e),
+        };
+        let settle = SettleConfig {
+            settle_ms: args.effective_settle_ms(),
+            ..self.settle.clone()
+        };
+        let req = CaptureRequest {
+            format: args.format.clone(),
+            controls: args
+                .controls
+                .as_ref()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
+            lock_exposure: args.effective_lock_exposure(),
+        };
+        let max_inline = args.effective_max_inline_width();
+        let save = args.effective_save();
+        let persist = args.persist_controls;
+        let requested_controls = req.controls.clone();
+
+        let outcome = match self
+            .registry
+            .capture(&summary.name, move |session, warm| {
+                pipeline::run_capture(session, warm, &req, &settle)
+            })
+            .await
+        {
+            Ok((o, _)) => o,
+            Err(e) => return tool_error(&e),
+        };
+
+        if persist {
+            let values: Vec<(String, crate::backend::ControlValue)> = outcome
+                .controls_applied
+                .iter()
+                .filter_map(|id| {
+                    requested_controls
+                        .iter()
+                        .find(|(k, _)| k == id)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                })
+                .collect();
+            self.registry.persist_controls(&summary.name, &values).await;
+        }
+
+        // Encode outside the registry lock and off the reactor: a 4K JPEG/PNG
+        // encode blocks for hundreds of milliseconds (plan §5).
+        let frame = outcome.frame;
+        let captures = self.captures.clone();
+        let name = summary.name.clone();
+        let encoded = tokio::task::spawn_blocking(move || {
+            let (jpeg, inline_width) = crate::imageio::encode_jpeg_inline(&frame, max_inline)?;
+            let file_path = if save {
+                let stem = format!(
+                    "{}_{}",
+                    name,
+                    chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ")
+                );
+                Some(captures.write_png(&frame, &stem)?.display().to_string())
+            } else {
+                None
+            };
+            Ok::<_, Error>((jpeg, inline_width, file_path))
+        })
+        .await;
+        let (jpeg, inline_width, file_path) = match encoded {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return tool_error(&e),
+            Err(e) => return tool_error(&Error::Backend(format!("encode task panicked: {e}"))),
+        };
+
+        let out = CapturePhotoOutput {
+            camera: summary.name,
+            file_path,
+            saved: save,
+            actual_width: outcome.actual_format.width,
+            actual_height: outcome.actual_format.height,
+            fourcc: outcome.actual_format.fourcc.clone(),
+            fps: outcome.actual_format.fps,
+            settle_ms_used: outcome.settle_ms_used,
+            warm: outcome.warm,
+            exposure_locked: outcome.exposure_locked,
+            exposure_lock_reason: outcome.exposure_lock_reason,
+            controls_applied: outcome.controls_applied,
+            controls_rejected: outcome
+                .controls_rejected
+                .into_iter()
+                .map(|(id, code)| RejectedControl { id, code })
+                .collect(),
+            inline_width,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            source: self.source.clone(),
+        };
+        let mut result = ok_json(out);
+        // Image first so the model sees it before the metadata block.
+        result.content.insert(
+            0,
+            ContentBlock::image(
+                base64::engine::general_purpose::STANDARD.encode(&jpeg),
+                "image/jpeg",
+            ),
+        );
+        result
+    }
+
+    #[tool(
+        name = "get_camera_settings",
+        description = "Report a camera's active format and full control state, including persisted controls the camera no longer exposes.",
+        output_schema = schema_arc::<GetCameraSettingsOutput>()
+    )]
+    async fn get_camera_settings(
+        &self,
+        Parameters(args): Parameters<GetCameraSettingsArgs>,
+    ) -> CallToolResult {
+        let summary = match self.registry.resolve(&args.camera).await {
+            Ok(s) => s,
+            Err(e) => return tool_error(&e),
+        };
+        let (active_format, controls) = match self.registry.settings(&summary.name).await {
+            Ok(v) => v,
+            Err(e) => return tool_error(&e),
+        };
+        let profile_persisted = self.registry.profile_controls(&summary.name).await;
+        let unsupported = profile_persisted
+            .keys()
+            .filter(|id| !controls.iter().any(|c| &c.id == *id))
+            .map(|id| UnsupportedControl {
+                requested_id: id.clone(),
+                reason: "not exposed by this camera".into(),
+            })
+            .collect();
+        ok_json(GetCameraSettingsOutput {
+            name: summary.name,
+            status: summary.status,
+            active_format,
+            controls,
+            unsupported,
+            profile_persisted,
+        })
+    }
+
+    #[tool(
+        name = "set_camera_settings",
+        description = "Apply camera controls; rejected controls are reported honestly with stable error codes, applied values can be persisted to the profile.",
+        output_schema = schema_arc::<SetCameraSettingsOutput>()
+    )]
+    async fn set_camera_settings(
+        &self,
+        Parameters(args): Parameters<SetCameraSettingsArgs>,
+    ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        let summary = match self.registry.resolve(&args.camera).await {
+            Ok(s) => s,
+            Err(e) => return tool_error(&e),
+        };
+        let controls: Vec<(String, crate::backend::ControlValue)> =
+            args.controls.into_iter().collect();
+        match self
+            .registry
+            .set_settings(&summary.name, controls, args.persist)
+            .await
+        {
+            Ok(outcome) => ok_json(SetCameraSettingsOutput {
+                applied: outcome.applied,
+                rejected: outcome.rejected,
+            }),
+            Err(e) => tool_error(&e),
+        }
+    }
+
+    #[tool(
+        name = "close_camera",
+        description = "Close a camera's warm session (idempotent).",
+        output_schema = schema_arc::<CloseCameraOutput>()
+    )]
+    async fn close_camera(&self, Parameters(args): Parameters<CloseCameraArgs>) -> CallToolResult {
+        let summary = match self.registry.resolve(&args.camera).await {
+            Ok(s) => s,
+            Err(e) => return tool_error(&e),
+        };
+        match self.registry.close(&summary.name).await {
+            Ok((closed, was_warm)) => ok_json(CloseCameraOutput {
+                name: summary.name,
+                closed,
+                was_warm,
+            }),
+            Err(e) => tool_error(&e),
+        }
+    }
+}
+
+#[tool_handler(
+    name = "webcam-mcp",
+    instructions = "Webcam capture for agents: stable multi-camera identity, warm sessions, honest control reporting. Cold captures settle ~5.5 s; warm captures are fast — pre-warm with open_camera."
+)]
+impl ServerHandler for WebcamServer {}
+
+/// Serve over stdio until the peer disconnects. stdout is the MCP channel.
+pub async fn serve_stdio(
+    registry: Arc<Registry>,
+    captures: Arc<CaptureDir>,
+    settle: SettleConfig,
+    source: impl Into<String>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let server = WebcamServer::new(registry, captures, settle, source);
+    let service = server.serve(rmcp::transport::io::stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::mock::MockBackend;
+    use crate::backend::ControlValue;
+    use crate::registry::RegistryConfig;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("webcam-mcp-server-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    async fn server(tag: &str) -> (WebcamServer, Arc<MockBackend>) {
+        let backend = Arc::new(MockBackend::new());
+        let dir = temp_dir(tag);
+        let registry = Arc::new(Registry::new(
+            backend.clone(),
+            RegistryConfig::with_config_dir(dir.clone()),
+        ));
+        registry.refresh().await.unwrap();
+        let captures = Arc::new(CaptureDir::new(dir.join("captures")).unwrap());
+        let settle = SettleConfig {
+            settle_ms: 50,
+            lock_delay_ms: 0,
+            ..Default::default()
+        };
+        (
+            WebcamServer::new(registry, captures, settle, "mock"),
+            backend,
+        )
+    }
+
+    fn capture_args(camera: &str) -> CapturePhotoArgs {
+        CapturePhotoArgs {
+            camera: camera.into(),
+            format: None,
+            controls: None,
+            persist_controls: false,
+            lock_exposure: None,
+            settle_ms: Some(50),
+            max_inline_width: Some(64),
+            save: Some(true),
+        }
+    }
+
+    #[test]
+    fn tool_router_lists_six_tools_with_output_schemas() {
+        let router = WebcamServer::tool_router();
+        let tools = router.list_all();
+        let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+        for expected in [
+            "list_cameras",
+            "open_camera",
+            "capture_photo",
+            "get_camera_settings",
+            "set_camera_settings",
+            "close_camera",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing tool {expected}: {names:?}"
+            );
+        }
+        for t in &tools {
+            assert!(
+                t.output_schema.is_some(),
+                "tool {} lacks outputSchema",
+                t.name
+            );
+        }
+        let capture = tools.iter().find(|t| t.name == "capture_photo").unwrap();
+        let schema = serde_json::to_value(&capture.input_schema).unwrap();
+        let props = schema.get("properties").unwrap();
+        assert!(props.get("camera").is_some());
+        assert!(props.get("dir").is_none());
+    }
+
+    #[tokio::test]
+    async fn capture_photo_returns_image_and_structured_content() {
+        let (server, _) = server("capture").await;
+        let result = server.capture_photo(Parameters(capture_args("s600"))).await;
+        assert_eq!(result.is_error, Some(false));
+        assert!(
+            matches!(result.content.first(), Some(ContentBlock::Image(_))),
+            "first content block must be the inline image"
+        );
+        let structured = result.structured_content.expect("structuredContent");
+        assert_eq!(structured["camera"], "emeet-smartcam-s600");
+        assert_eq!(structured["actual_width"], 64);
+        assert_eq!(structured["fourcc"], "YUY2");
+        let path = structured["file_path"].as_str().expect("file_path");
+        assert!(path.ends_with(".png"));
+        assert!(std::path::Path::new(path).exists());
+        assert_eq!(structured["saved"], true);
+    }
+
+    #[tokio::test]
+    async fn capture_photo_unknown_camera_is_structured_error() {
+        let (server, _) = server("capture-err").await;
+        let result = server
+            .capture_photo(Parameters(capture_args("does-not-exist")))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structuredContent");
+        assert_eq!(structured["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn list_cameras_includes_formats_and_controls() {
+        let (server, _) = server("list").await;
+        let result = server.list_cameras(Parameters(ListCamerasArgs {})).await;
+        let structured = result.structured_content.expect("structuredContent");
+        let cams = structured["cameras"].as_array().unwrap();
+        assert_eq!(cams.len(), 2);
+        let s600 = cams
+            .iter()
+            .find(|c| c["name"] == "emeet-smartcam-s600")
+            .unwrap();
+        assert!(!s600["formats_top"].as_array().unwrap().is_empty());
+        assert!(s600["controls_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "brightness"));
+    }
+
+    #[tokio::test]
+    async fn set_settings_reports_applied_and_rejected() {
+        let (server, _) = server("set").await;
+        let mut controls = BTreeMap::new();
+        controls.insert("brightness".to_string(), ControlValue::Int(70));
+        controls.insert("bogus".to_string(), ControlValue::Bool(true));
+        let result = server
+            .set_camera_settings(Parameters(SetCameraSettingsArgs {
+                camera: "s600".into(),
+                controls,
+                persist: false,
+            }))
+            .await;
+        let structured = result.structured_content.expect("structuredContent");
+        assert_eq!(structured["applied"][0]["id"], "brightness");
+        assert_eq!(structured["rejected"][0]["id"], "bogus");
+        assert_eq!(structured["rejected"][0]["code"], "not_supported_by_camera");
+    }
+
+    #[tokio::test]
+    async fn open_then_capture_is_warm() {
+        let (server, _) = server("warm").await;
+        let open = server
+            .open_camera(Parameters(OpenCameraArgs {
+                camera: "s600".into(),
+                format: None,
+                settle_ms: Some(50),
+            }))
+            .await;
+        let open_structured = open.structured_content.expect("structuredContent");
+        assert_eq!(open_structured["warm"], false);
+        let capture = server.capture_photo(Parameters(capture_args("s600"))).await;
+        let structured = capture.structured_content.expect("structuredContent");
+        assert_eq!(structured["warm"], true);
+        assert!(structured["settle_ms_used"].as_u64().unwrap() < 500);
+    }
+}

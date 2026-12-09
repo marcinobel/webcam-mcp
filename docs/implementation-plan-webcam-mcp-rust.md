@@ -382,3 +382,36 @@ showed gaps.
   local machine is the trust boundary; retention/rotation is a P2 item (rev 2).
 - No video recording in v1; no post-processing filters presented as camera settings.
 - Binary name: `webcam-mcp`.
+
+## 13. Deviations and upstream bugs found during implementation (2026-12-09)
+
+The P1 implementation exposed four nokhwa 0.10.11 / nokhwa-bindings-macos 0.2.4 defects that
+changed the design:
+
+- **Format enumeration is broken on macOS.** The AVFoundation adapter inverts the fourcc
+  filter in `compatible_list_by_resolution`, so `compatible_camera_formats()` is empty and
+  `Camera::set_camera_requset` cannot work. `src/backend/nokhwa.rs` reads formats from
+  `nokhwa-bindings-macos::AVCaptureDevice::supported_formats()` and opens with
+  `RequestedFormatType::Exact`. This adds `nokhwa-bindings-macos` as a direct dependency,
+  contradicting §2's "macOS needs no custom FFI" — accepted.
+- **Control writes are broken and dangerous.** `set_control` sends getter selectors
+  (`exposureMode:` instead of `setExposureMode:`), never locks the device, and its `unlock()`
+  is a no-op. The resulting Objective-C exception aborts the process on modern Rust. All
+  writes we expose go through the local `mod avf` (objc `msg_send`): correct selectors,
+  `lockForConfiguration`/`unlockForConfiguration` pairing, range checks before calls that
+  could raise. `objc` is a direct dependency on macOS.
+- **The frame queue is unbounded.** A warm session accumulates 1080p frames at ~130 MB/s
+  while idle, i.e. gigabytes per minute. `nokhwa` and `nokhwa-bindings-macos` are vendored
+  with a two-slot queue and a non-blocking send (`vendor/README.md`); an idle-RSS regression
+  test guards it. The cold path flushes the queue after the post-lock delay so the shot is
+  fresh (nokhwa's `frame()` returns the oldest queued frame).
+- **Frame rate is promoted on stream open.** `open_stream` refreshes the format and re-applies
+  the range maximum, so an S600 asked for 1920x1080@30 runs at 60. The reported `fps` comes
+  from `activeVideoMinFrameDuration`, so metadata states what the device is doing.
+
+Wire-shape deviations from §6, kept because they are simpler for clients: `status` serializes
+lowercase (`open`/`closed`/`offline`); `capture_photo.controls_applied` is a list of ids;
+`set_camera_settings` returns `applied: [{id, old, new}]` and `rejected: [{id, code, message}]`;
+`ControlDescriptor.range` is `{min, max, step}`. `capture_photo.persist_controls` persists
+applied values through the same path as `set_camera_settings`. TCC denial at startup keeps the
+server alive (empty camera list; every resolve returns `tcc_denied`) instead of exiting.

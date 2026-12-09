@@ -18,6 +18,7 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 thiserror = "2"
@@ -27,3 +28,21 @@ directories = "6"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Direct access to AVFoundation device enumeration: nokhwa 0.10.11's adapter
+# inverts the fourcc filter in compatible_list_by_resolution (upstream bug),
+# so format lists and open() must bypass it. See src/backend/nokhwa.rs.
+nokhwa-bindings-macos = "0.2"
+# Control writes go through our own msg_send calls: the bindings' set_control
+# sends getter selectors (`exposureMode:` instead of `setExposureMode:`), which
+# raises an Objective-C exception and aborts the process on modern Rust.
+objc = "0.2"
+
+# Vendored with two minimal patches (see vendor/README.md): nokhwa's AVFoundation
+# backend used an unbounded frame queue, which grows without bound while a warm
+# session is idle (~130 MB/s per 1080p camera). The vendored copies bound the
+# queue and drop frames instead of blocking the capture delegate.
+[patch.crates-io]
+nokhwa = { path = "vendor/nokhwa" }
+nokhwa-bindings-macos = { path = "vendor/nokhwa-bindings-macos" }

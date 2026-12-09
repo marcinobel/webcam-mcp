@@ -1,11 +1,1371 @@
-//! nokhwa backend (plan §4/§5) — implemented by the backend workstream.
+//! nokhwa backend (plan §4/§5) — macOS AVFoundation via `nokhwa` 0.10.11.
 //!
-//! Requirements recap (see plan §2/§4/§5):
-//! - `nokhwa_initialize()` before any enumeration; `nokhwa_check()` behind a flag.
-//! - `Camera` is `!Send`/`!Sync` without `camera-sync-impl` — pin `Send` with a
-//!   compile-time assertion here (`assert_send::<NokhwaSession>()`).
-//! - Identity: probe whether `CameraIndex::UniqueString` is populated on macOS;
-//!   report it honestly in `CameraDescriptor::unique_string` (plan §5 day-1 probe).
-//! - Map `KnownCameraControl` ⇄ tool-facing snake_case ids; never emulate
-//!   unsupported controls (plan §6).
-//! - FourCC strings as the backend reports them (e.g. "YUY2", "MJPG", "I420").
+//! Verified against the vendored sources (2026-12-09):
+//! - `nokhwa::query(ApiBackend::Auto)` enumerates devices; on AVFoundation the
+//!   device's **uniqueID is `CameraInfo::misc()`** (nokhwa-bindings-macos-0.2.4
+//!   src/lib.rs:594) — this is the stable identity anchor (§5).
+//! - `Camera` is `Send` only behind `camera-sync-impl` (nokhwa src/camera.rs:581)
+//!   — enabled in Cargo.toml, asserted below.
+//! - On macOS, `KnownCameraControl::{Focus,Exposure,WhiteBalance}` are **enum**
+//!   controls (0=locked, 1=auto, 2=continuous, …) — mapped to the tool-facing
+//!   `*_auto` booleans the pipeline expects (plan §6).
+//! - 420v/420f bi-planar buffers are **labelled `FrameFormat::YUYV`** by the
+//!   bindings (nokhwa-bindings-macos src/lib.rs:397-403); the converter tells
+//!   YUY2 from NV12 by buffer size.
+//! - TCC: `nokhwa_initialize(callback)` wraps `requestAccessForMediaType`;
+//!   `nokhwa_check()` reflects the authorization status.
+
+use super::{
+    ActiveFormat, CameraBackend, CameraDescriptor, CameraSession, Capabilities, ControlDescriptor,
+    ControlValue, Error, FormatDescriptor, FormatRequest, Frame, Range, Result, ValueType,
+};
+use nokhwa::utils::{
+    ApiBackend, CameraControl, CameraFormat, CameraIndex, ControlValueDescription, FrameFormat,
+    KnownCameraControl, KnownCameraControlFlag, RequestedFormat, RequestedFormatType,
+};
+use nokhwa::{nokhwa_check, nokhwa_initialize, query, Camera, NokhwaError};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+/// Preferred pixel formats for requests (order matters: cheapest decode first).
+const WANTED_FORMATS: &[FrameFormat] = &[
+    FrameFormat::MJPEG,
+    FrameFormat::YUYV,
+    FrameFormat::NV12,
+    FrameFormat::GRAY,
+    FrameFormat::RAWRGB,
+    FrameFormat::RAWBGR,
+];
+
+const DEFAULT_WIDTH: u32 = 1920;
+const DEFAULT_HEIGHT: u32 = 1080;
+const DEFAULT_FPS: u32 = 30;
+
+pub struct NokhwaBackend {
+    /// Capabilities cache keyed by unique id (or human name when absent), so
+    /// `list_cameras` never opens a second handle on an already-open camera.
+    caps_cache: Mutex<HashMap<String, Capabilities>>,
+}
+
+impl NokhwaBackend {
+    pub fn new() -> Self {
+        Self {
+            caps_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Backend id for metadata, e.g. `nokhwa-avf`.
+    pub fn platform_id() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "nokhwa-avf"
+        } else if cfg!(target_os = "linux") {
+            "nokhwa-v4l2"
+        } else if cfg!(target_os = "windows") {
+            "nokhwa-msmf"
+        } else {
+            "nokhwa"
+        }
+    }
+
+    fn cache_key(d: &CameraDescriptor) -> String {
+        d.unique_string
+            .clone()
+            .unwrap_or_else(|| format!("{}#{}", d.human_name, d.index))
+    }
+}
+
+impl Default for NokhwaBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Ensure AVFoundation permission is settled exactly once.
+///
+/// `nokhwa_check()` is a cheap status read; when not authorized we request
+/// access and wait for the callback. A headless launch with no prompt surface
+/// times out → `tcc_denied` (plan §8).
+fn ensure_initialized() -> Result<()> {
+    static STATE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        if nokhwa_check() {
+            return Ok(());
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let tx = Mutex::new(tx);
+        nokhwa_initialize(move |granted| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(granted);
+            }
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("camera permission denied".to_string()),
+            Err(_) => Err("camera permission request timed out".to_string()),
+        }
+    });
+    match state {
+        Ok(()) => Ok(()),
+        Err(msg) => {
+            tracing::warn!(reason = %msg, "camera permission unavailable");
+            Err(Error::TccDenied)
+        }
+    }
+}
+
+fn map_err(e: NokhwaError) -> Error {
+    let full = e.to_string();
+    let lower = full.to_lowercase();
+    if ["authoriz", "permission", "denied", "tcc", "not allowed"]
+        .iter()
+        .any(|p| lower.contains(p))
+    {
+        return Error::TccDenied;
+    }
+    if [
+        "busy",
+        "in use",
+        "already in",
+        "lock rejected",
+        "lockforconfiguration",
+        "cannot lock for configuration",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        return Error::DeviceBusy(full);
+    }
+    match e {
+        NokhwaError::SetPropertyError {
+            property,
+            value,
+            error,
+        } => {
+            let el = error.to_lowercase();
+            if el.contains("read only")
+                || el.contains("disabled")
+                || el.contains("not supported")
+                || el.contains("does not exist")
+            {
+                Error::NotSupportedByCamera {
+                    control: property,
+                    reason: error,
+                }
+            } else if el.contains("verify") || el.contains("range") {
+                Error::OutOfRange {
+                    control: property,
+                    value,
+                    range: "advertised range".into(),
+                }
+            } else {
+                Error::Backend(format!("set {property}={value}: {error}"))
+            }
+        }
+        NokhwaError::UnsupportedOperationError(_) | NokhwaError::NotImplementedError(_) => {
+            Error::NotExposedByBackend { feature: full }
+        }
+        NokhwaError::ReadFrameError(msg) => {
+            let ml = msg.to_lowercase();
+            if ml.contains("disconnect") || ml.contains("closed") {
+                Error::DeviceOffline(full)
+            } else {
+                Error::GrabTimeout
+            }
+        }
+        NokhwaError::OpenDeviceError(_, _) | NokhwaError::OpenStreamError(_) => {
+            Error::DeviceOffline(full)
+        }
+        _ => Error::Backend(full),
+    }
+}
+
+fn active_from(cf: CameraFormat) -> ActiveFormat {
+    ActiveFormat {
+        width: cf.width(),
+        height: cf.height(),
+        fps: f64::from(cf.frame_rate()),
+        fourcc: cf.format().to_string(),
+    }
+}
+
+fn parse_fourcc(s: &str) -> Result<FrameFormat> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "MJPEG" | "MJPG" => Ok(FrameFormat::MJPEG),
+        "YUYV" | "YUY2" => Ok(FrameFormat::YUYV),
+        "NV12" => Ok(FrameFormat::NV12),
+        "GRAY" | "GREY" => Ok(FrameFormat::GRAY),
+        "RAWRGB" => Ok(FrameFormat::RAWRGB),
+        "RAWBGR" => Ok(FrameFormat::RAWBGR),
+        other => Err(Error::InvalidParam(format!(
+            "unknown fourcc '{other}'; expected one of MJPEG/MJPG, YUYV/YUY2, NV12, GRAY, RAWRGB, RAWBGR"
+        ))),
+    }
+}
+
+/// Tool-facing id for a nokhwa control (plan §6 naming conventions).
+///
+/// On macOS the bindings' enum names are misleading: `Brightness` is actually
+/// ISO, `Gamma` is exposure duration, and `Iris` is the (read-only) lens
+/// aperture. The ids below follow what the camera really exposes.
+fn control_id(k: KnownCameraControl) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        match k {
+            KnownCameraControl::Brightness => return Some("iso"),
+            KnownCameraControl::Gamma => return Some("exposure_duration"),
+            KnownCameraControl::Iris => return Some("lens_aperture"),
+            KnownCameraControl::BacklightComp => return Some("low_light_comp"),
+            KnownCameraControl::Other(0) | KnownCameraControl::Other(2) => return None, // POI (Point)
+            KnownCameraControl::Other(1) => return Some("focus_manual"),
+            KnownCameraControl::Other(3) => return Some("exposure_face_driven"),
+            KnownCameraControl::Other(4) => return Some("exposure_target_bias"),
+            KnownCameraControl::Other(5) => return Some("torch"),
+            KnownCameraControl::Other(6) => return Some("distortion_correction"),
+            _ => {}
+        }
+    }
+    Some(match k {
+        KnownCameraControl::Brightness => "brightness",
+        KnownCameraControl::Contrast => "contrast",
+        KnownCameraControl::Hue => "hue",
+        KnownCameraControl::Saturation => "saturation",
+        KnownCameraControl::Sharpness => "sharpness",
+        KnownCameraControl::Gamma => "gamma",
+        KnownCameraControl::WhiteBalance => "whitebalance_auto",
+        KnownCameraControl::BacklightComp => "backlight_comp",
+        KnownCameraControl::Gain => "gain",
+        KnownCameraControl::Pan => "pan",
+        KnownCameraControl::Tilt => "tilt",
+        KnownCameraControl::Zoom => "zoom_digital",
+        KnownCameraControl::Exposure => "exposure_auto",
+        KnownCameraControl::Iris => "iris",
+        KnownCameraControl::Focus => "focus_auto",
+        KnownCameraControl::Other(_) => return None,
+    })
+}
+
+/// Inverse of [`control_id`]. Only the nokhwa control path and tests need it;
+/// macOS writes go straight from the tool id to AVFoundation.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn known_from_id(id: &str) -> Option<KnownCameraControl> {
+    #[cfg(target_os = "macos")]
+    {
+        match id {
+            "iso" => return Some(KnownCameraControl::Brightness),
+            "exposure_duration" => return Some(KnownCameraControl::Gamma),
+            "lens_aperture" => return Some(KnownCameraControl::Iris),
+            "low_light_comp" => return Some(KnownCameraControl::BacklightComp),
+            "focus_manual" => return Some(KnownCameraControl::Other(1)),
+            "exposure_face_driven" => return Some(KnownCameraControl::Other(3)),
+            "exposure_target_bias" => return Some(KnownCameraControl::Other(4)),
+            "torch" => return Some(KnownCameraControl::Other(5)),
+            "distortion_correction" => return Some(KnownCameraControl::Other(6)),
+            _ => {}
+        }
+    }
+    Some(match id {
+        "brightness" => KnownCameraControl::Brightness,
+        "contrast" => KnownCameraControl::Contrast,
+        "hue" => KnownCameraControl::Hue,
+        "saturation" => KnownCameraControl::Saturation,
+        "sharpness" => KnownCameraControl::Sharpness,
+        "gamma" => KnownCameraControl::Gamma,
+        "whitebalance_auto" => KnownCameraControl::WhiteBalance,
+        "backlight_comp" => KnownCameraControl::BacklightComp,
+        "gain" => KnownCameraControl::Gain,
+        "pan" => KnownCameraControl::Pan,
+        "tilt" => KnownCameraControl::Tilt,
+        "zoom_digital" => KnownCameraControl::Zoom,
+        "exposure_auto" => KnownCameraControl::Exposure,
+        "iris" => KnownCameraControl::Iris,
+        "focus_auto" => KnownCameraControl::Focus,
+        _ => return None,
+    })
+}
+
+fn is_mode_control(k: KnownCameraControl) -> bool {
+    matches!(
+        k,
+        KnownCameraControl::Focus | KnownCameraControl::Exposure | KnownCameraControl::WhiteBalance
+    )
+}
+
+fn control_descriptor(c: &CameraControl) -> Option<ControlDescriptor> {
+    let id = control_id(c.control())?.to_string();
+    let label = c.name().to_string();
+    // Honest capabilities: a read-only/disabled control is readable but not
+    // settable, so `manual_supported` must be false.
+    let writable = !c.flag().iter().any(|f| {
+        matches!(
+            f,
+            KnownCameraControlFlag::ReadOnly | KnownCameraControlFlag::Disabled
+        )
+    });
+    match c.description() {
+        ControlValueDescription::Enum {
+            value,
+            possible,
+            default,
+        } => {
+            if is_mode_control(c.control()) {
+                // Mode enum → tool-facing boolean (false = locked/manual).
+                Some(ControlDescriptor {
+                    id,
+                    label,
+                    value_type: ValueType::Bool,
+                    range: None,
+                    default: Some(ControlValue::Bool(*default != 0)),
+                    auto_supported: writable && possible.iter().any(|v| *v != 0),
+                    manual_supported: writable && possible.contains(&0),
+                    current: Some(ControlValue::Bool(*value != 0)),
+                })
+            } else {
+                let (min, max) = (
+                    possible.iter().min().copied()? as f64,
+                    possible.iter().max().copied()? as f64,
+                );
+                Some(ControlDescriptor {
+                    id,
+                    label,
+                    value_type: ValueType::Int,
+                    range: Some(Range {
+                        min,
+                        max,
+                        step: Some(1.0),
+                    }),
+                    default: Some(ControlValue::Int(*default)),
+                    auto_supported: false,
+                    manual_supported: writable,
+                    current: Some(ControlValue::Int(*value)),
+                })
+            }
+        }
+        ControlValueDescription::IntegerRange {
+            min,
+            max,
+            value,
+            step,
+            default,
+        } => Some(ControlDescriptor {
+            id,
+            label,
+            value_type: ValueType::Int,
+            range: Some(Range {
+                min: *min as f64,
+                max: *max as f64,
+                step: Some(*step as f64),
+            }),
+            default: Some(ControlValue::Int(*default)),
+            auto_supported: false,
+            manual_supported: writable,
+            current: Some(ControlValue::Int(*value)),
+        }),
+        ControlValueDescription::Integer {
+            value,
+            default,
+            step,
+        } => {
+            let _ = step;
+            Some(ControlDescriptor {
+                id,
+                label,
+                value_type: ValueType::Int,
+                range: None,
+                default: Some(ControlValue::Int(*default)),
+                auto_supported: false,
+                manual_supported: writable,
+                current: Some(ControlValue::Int(*value)),
+            })
+        }
+        ControlValueDescription::FloatRange {
+            min,
+            max,
+            value,
+            step,
+            default,
+        } => Some(ControlDescriptor {
+            id,
+            label,
+            value_type: ValueType::Float,
+            range: Some(Range {
+                min: *min,
+                max: *max,
+                step: Some(*step),
+            }),
+            default: Some(ControlValue::Float(*default)),
+            auto_supported: false,
+            manual_supported: writable,
+            current: Some(ControlValue::Float(*value)),
+        }),
+        ControlValueDescription::Float {
+            value,
+            default,
+            step,
+        } => {
+            let _ = step;
+            Some(ControlDescriptor {
+                id,
+                label,
+                value_type: ValueType::Float,
+                range: None,
+                default: Some(ControlValue::Float(*default)),
+                auto_supported: false,
+                manual_supported: writable,
+                current: Some(ControlValue::Float(*value)),
+            })
+        }
+        ControlValueDescription::Boolean { value, default } => Some(ControlDescriptor {
+            id,
+            label,
+            value_type: ValueType::Bool,
+            range: None,
+            default: Some(ControlValue::Bool(*default)),
+            auto_supported: false,
+            manual_supported: writable,
+            current: Some(ControlValue::Bool(*value)),
+        }),
+        // String/Bytes/KeyValuePair/Point/RGB are not representable in the P1
+        // ControlValue vocabulary — honest absence, never emulation (plan §6).
+        _ => None,
+    }
+}
+
+impl CameraBackend for NokhwaBackend {
+    fn id(&self) -> &'static str {
+        Self::platform_id()
+    }
+
+    fn list(&self) -> Result<Vec<CameraDescriptor>> {
+        ensure_initialized()?;
+        let infos = query(ApiBackend::Auto).map_err(map_err)?;
+        Ok(infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                let misc = info.misc();
+                CameraDescriptor {
+                    backend: self.id().to_string(),
+                    index: i as u32,
+                    unique_string: if misc.trim().is_empty() {
+                        None
+                    } else {
+                        Some(misc)
+                    },
+                    human_name: info.human_name(),
+                }
+            })
+            .collect())
+    }
+
+    fn capabilities(&self, d: &CameraDescriptor) -> Result<Capabilities> {
+        let key = Self::cache_key(d);
+        if let Ok(cache) = self.caps_cache.lock() {
+            if let Some(caps) = cache.get(&key) {
+                return Ok(caps.clone());
+            }
+        }
+        ensure_initialized()?;
+        let index = device_key(d);
+        let formats = device_formats(&index)?;
+        // Controls require a live Camera object. Build it with a format the
+        // device will accept — no stream is opened.
+        let camera = build_camera(&index, &formats, None, None)?;
+        let controls = camera
+            .camera_controls()
+            .map_err(map_err)?
+            .iter()
+            .filter_map(control_descriptor)
+            .collect();
+        let caps = Capabilities {
+            formats: formats.iter().map(format_descriptor).collect(),
+            controls,
+        };
+        if let Ok(mut cache) = self.caps_cache.lock() {
+            cache.insert(key, caps.clone());
+        }
+        Ok(caps)
+    }
+
+    fn open(
+        &self,
+        d: &CameraDescriptor,
+        fmt: Option<&FormatRequest>,
+    ) -> Result<Box<dyn CameraSession + Send>> {
+        ensure_initialized()?;
+        let index = device_key(d);
+        let formats = device_formats(&index)?;
+        let mut camera = build_camera(&index, &formats, fmt, None)?;
+        camera.open_stream().map_err(map_err)?;
+        // open_stream re-applies the format through set_all (one leaked lock).
+        #[cfg(target_os = "macos")]
+        avf::unlock(&index);
+        // Cache capabilities from the live session for later list_cameras calls.
+        if let Ok(controls) = camera.camera_controls() {
+            let caps = Capabilities {
+                formats: formats.iter().map(format_descriptor).collect(),
+                controls: controls.iter().filter_map(control_descriptor).collect(),
+            };
+            if let Ok(mut cache) = self.caps_cache.lock() {
+                cache.insert(Self::cache_key(d), caps);
+            }
+        }
+        Ok(Box::new(NokhwaSession {
+            camera: Some(camera),
+            index,
+            label: d.human_name.clone(),
+            applied: fmt.cloned(),
+        }))
+    }
+}
+
+/// Stable device handle for opening: the AVFoundation uniqueID when the
+/// backend reports one. Enumeration order (and thus `CameraIndex::Index`)
+/// is not stable across calls on macOS, so the index alone can address the
+/// wrong camera — the uniqueID cannot.
+fn device_key(d: &CameraDescriptor) -> CameraIndex {
+    match d.unique_string.as_deref() {
+        Some(s) if !s.trim().is_empty() => CameraIndex::String(s.to_string()),
+        _ => CameraIndex::Index(d.index),
+    }
+}
+
+/// Construct a `Camera` with the exact chosen format.
+fn new_camera(index: &CameraIndex, format: CameraFormat) -> Result<Camera> {
+    let camera = Camera::new(
+        index.clone(),
+        RequestedFormat::with_formats(RequestedFormatType::Exact(format), WANTED_FORMATS),
+    )
+    .map_err(map_err)?;
+    // Camera::new's set_all takes lockForConfiguration and the bindings' unlock
+    // is a no-op; balance it so other apps can reconfigure the camera.
+    #[cfg(target_os = "macos")]
+    avf::unlock(index);
+    Ok(camera)
+}
+
+/// Choose a format and build the camera; if `set_all` rejects the frame rate
+/// (it only matches a range's *max* fps, so listed minima are not settable),
+/// retry once with the highest fps for the same resolution + fourcc.
+fn build_camera(
+    index: &CameraIndex,
+    formats: &[CameraFormat],
+    req: Option<&FormatRequest>,
+    current: Option<CameraFormat>,
+) -> Result<Camera> {
+    let chosen = choose_format(formats, req, current)?;
+    match new_camera(index, chosen) {
+        Ok(camera) => Ok(camera),
+        Err(e) => match max_fps_variant(formats, chosen) {
+            Some(alt) => {
+                tracing::debug!(
+                    requested = %chosen,
+                    fallback = %alt,
+                    error = %e,
+                    "frame rate not settable, retrying with the range maximum"
+                );
+                new_camera(index, alt)
+            }
+            None => Err(e),
+        },
+    }
+}
+
+fn max_fps_variant(formats: &[CameraFormat], chosen: CameraFormat) -> Option<CameraFormat> {
+    formats
+        .iter()
+        .filter(|f| {
+            f.width() == chosen.width()
+                && f.height() == chosen.height()
+                && f.format() == chosen.format()
+        })
+        .max_by_key(|f| f.frame_rate())
+        .copied()
+        .filter(|f| *f != chosen)
+}
+
+/// Real format list for a device.
+///
+/// nokhwa 0.10.11's AVFoundation adapter inverts the fourcc filter in
+/// `compatible_list_by_resolution` (upstream bug), so its
+/// `compatible_camera_formats()` is unusable — read the device's formats from
+/// the bindings directly instead.
+#[cfg(target_os = "macos")]
+fn device_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
+    use nokhwa_bindings_macos::AVCaptureDevice;
+    let dev = AVCaptureDevice::new(index).map_err(map_err)?;
+    let mut formats = dev.supported_formats().map_err(map_err)?;
+    formats.sort_by_key(|f| (f.width(), f.height(), f.frame_rate(), f.format()));
+    formats.dedup_by(|a, b| {
+        a.width() == b.width()
+            && a.height() == b.height()
+            && a.frame_rate() == b.frame_rate()
+            && a.format() == b.format()
+    });
+    Ok(formats)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn device_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
+    let mut cam = Camera::new(
+        index.clone(),
+        RequestedFormat::new::<nokhwa::pixel_format::RgbFormat>(
+            RequestedFormatType::AbsoluteHighestResolution,
+        ),
+    )
+    .map_err(map_err)?;
+    cam.compatible_camera_formats().map_err(map_err)
+}
+
+/// Pick the closest real device format for a request (own selector — the
+/// upstream `Closest` fulfillment is broken for the same AVFoundation reasons).
+fn choose_format(
+    formats: &[CameraFormat],
+    req: Option<&FormatRequest>,
+    current: Option<CameraFormat>,
+) -> Result<CameraFormat> {
+    let base = current.unwrap_or_else(|| {
+        CameraFormat::new_from(
+            DEFAULT_WIDTH,
+            DEFAULT_HEIGHT,
+            FrameFormat::YUYV,
+            DEFAULT_FPS,
+        )
+    });
+    let want_w = req.and_then(|r| r.width).unwrap_or(base.width());
+    let want_h = req.and_then(|r| r.height).unwrap_or(base.height());
+    let want_fps = req
+        .and_then(|r| r.fps)
+        .map(|f| f.round().max(1.0) as u32)
+        .unwrap_or(base.frame_rate());
+    let want_fmt = match req.and_then(|r| r.fourcc.as_deref()) {
+        Some(s) => Some(parse_fourcc(s)?),
+        None => None,
+    };
+    let candidates: Vec<&CameraFormat> = formats
+        .iter()
+        .filter(|f| want_fmt.is_none_or(|w| f.format() == w))
+        .collect();
+    if candidates.is_empty() {
+        let available: std::collections::BTreeSet<String> =
+            formats.iter().map(|f| f.format().to_string()).collect();
+        return Err(Error::NotSupportedByCamera {
+            control: "format".into(),
+            reason: format!(
+                "no format matches the request; available fourccs: {}",
+                available.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        });
+    }
+    let explicit_fps = req.and_then(|r| r.fps).is_some();
+    let res_dist = |f: &CameraFormat| {
+        (i64::from(f.width()) - i64::from(want_w)).abs()
+            + (i64::from(f.height()) - i64::from(want_h)).abs()
+    };
+    let best_res = candidates.iter().map(|f| res_dist(f)).min().unwrap_or(0);
+    let same_res: Vec<&CameraFormat> = candidates
+        .into_iter()
+        .filter(|f| res_dist(f) == best_res)
+        .collect();
+    let fps_dist = |f: &CameraFormat| (i64::from(f.frame_rate()) - i64::from(want_fps)).abs();
+    // Never default to a frame rate the device cannot set: listed minima are
+    // range floors, and `set_all` only matches a range's max. An explicit
+    // request keeps closest-match; `build_camera` retries the range max if the
+    // device still rejects it.
+    let pick = if explicit_fps {
+        same_res
+            .iter()
+            .min_by_key(|f| (fps_dist(f), std::cmp::Reverse(f.frame_rate())))
+    } else {
+        same_res
+            .iter()
+            .find(|f| f.frame_rate() == want_fps)
+            .or_else(|| same_res.iter().max_by_key(|f| f.frame_rate()))
+    };
+    pick.copied()
+        .ok_or_else(|| Error::Backend("no format candidates".into()))
+        .copied()
+}
+
+fn format_descriptor(f: &CameraFormat) -> FormatDescriptor {
+    FormatDescriptor {
+        width: f.width(),
+        height: f.height(),
+        fps: f64::from(f.frame_rate()),
+        fourcc: f.format().to_string(),
+    }
+}
+
+pub struct NokhwaSession {
+    camera: Option<Camera>,
+    index: CameraIndex,
+    label: String,
+    /// The format request this session was opened/last set with. Comparing
+    /// requests (not the device's active format) keeps repeated requests warm
+    /// even when the device promotes fps or reports a canonical FourCC.
+    applied: Option<FormatRequest>,
+}
+
+impl NokhwaSession {
+    fn cam(&mut self) -> Result<&mut Camera> {
+        self.camera
+            .as_mut()
+            .ok_or_else(|| Error::DeviceOffline("session closed".into()))
+    }
+
+    /// nokhwa's own control path (non-macOS). On macOS it is unusable: see
+    /// `mod avf` for the bindings' broken setters.
+    #[cfg(not(target_os = "macos"))]
+    fn set_control_via_nokhwa(&mut self, id: &str, value: ControlValue) -> Result<()> {
+        use nokhwa::utils::ControlValueSetter;
+        let known = known_from_id(id).ok_or_else(|| Error::NotSupportedByCamera {
+            control: id.to_string(),
+            reason: "unknown control id".into(),
+        })?;
+        let camera = self.cam()?;
+        let ctrl = camera
+            .camera_control(known)
+            .map_err(|_| Error::NotSupportedByCamera {
+                control: id.to_string(),
+                reason: "control not reported by this camera".into(),
+            })?;
+        let setter = match (ctrl.description(), &value) {
+            (ControlValueDescription::Enum { possible, .. }, ControlValue::Bool(b))
+                if is_mode_control(known) =>
+            {
+                if *b {
+                    // Prefer continuous (2) — the proven capture.swift recipe.
+                    if possible.contains(&2) {
+                        ControlValueSetter::EnumValue(2)
+                    } else {
+                        ControlValueSetter::EnumValue(1)
+                    }
+                } else {
+                    ControlValueSetter::EnumValue(0)
+                }
+            }
+            (ControlValueDescription::Enum { .. }, ControlValue::Int(i)) => {
+                ControlValueSetter::EnumValue(*i)
+            }
+            (ControlValueDescription::IntegerRange { .. }, ControlValue::Int(i)) => {
+                ControlValueSetter::Integer(*i)
+            }
+            (ControlValueDescription::Integer { .. }, ControlValue::Int(i)) => {
+                ControlValueSetter::Integer(*i)
+            }
+            (ControlValueDescription::FloatRange { .. }, ControlValue::Float(f)) => {
+                ControlValueSetter::Float(*f)
+            }
+            (ControlValueDescription::FloatRange { .. }, ControlValue::Int(i)) => {
+                ControlValueSetter::Float(*i as f64)
+            }
+            (ControlValueDescription::Float { .. }, ControlValue::Float(f)) => {
+                ControlValueSetter::Float(*f)
+            }
+            (ControlValueDescription::Float { .. }, ControlValue::Int(i)) => {
+                ControlValueSetter::Float(*i as f64)
+            }
+            (ControlValueDescription::Boolean { .. }, ControlValue::Bool(b)) => {
+                ControlValueSetter::Boolean(*b)
+            }
+            (ControlValueDescription::String { .. }, ControlValue::Str(s)) => {
+                ControlValueSetter::String(s.clone())
+            }
+            _ => {
+                return Err(Error::InvalidParam(format!(
+                    "control '{id}' does not accept value {value}"
+                )))
+            }
+        };
+        camera.set_camera_control(known, setter).map_err(map_err)
+    }
+}
+
+// The registry + spawn_blocking model requires Send (plan §5); this only
+// compiles because `camera-sync-impl` provides the impl (nokhwa camera.rs:581).
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<NokhwaSession>();
+};
+
+impl CameraSession for NokhwaSession {
+    fn active_format(&mut self) -> Result<ActiveFormat> {
+        // Refresh from the device: sessions reset activeFormat on commit
+        // (capture.swift finding) — the device is the source of truth.
+        let refreshed = self.cam()?.refresh_camera_format().map_err(map_err)?;
+        let mut active = active_from(refreshed);
+        // nokhwa derives fps as the max of the format's advertised ranges, not
+        // the configured frame duration; read the device's real duration.
+        #[cfg(target_os = "macos")]
+        if let Some(fps) = avf::active_fps(&self.index) {
+            active.fps = fps;
+        }
+        Ok(active)
+    }
+
+    fn controls(&self) -> Result<Vec<ControlDescriptor>> {
+        self.camera
+            .as_ref()
+            .ok_or_else(|| Error::DeviceOffline("session closed".into()))?
+            .camera_controls()
+            .map(|controls| controls.iter().filter_map(control_descriptor).collect())
+            .map_err(map_err)
+    }
+
+    fn set_control(&mut self, id: &str, value: ControlValue) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            avf::set_control(&self.index, id, &value)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.set_control_via_nokhwa(id, value)
+        }
+    }
+
+    fn set_format(&mut self, f: &FormatRequest) -> Result<ActiveFormat> {
+        let formats = device_formats(&self.index)?;
+        let current = self.cam()?.camera_format();
+        // Camera::set_camera_requset is unusable on 0.10.11/AVFoundation (it
+        // goes through the broken compatible_* path) — rebuild the session with
+        // the exact chosen format instead. One client per device: drop first.
+        drop(self.camera.take());
+        let mut camera = build_camera(&self.index, &formats, Some(f), Some(current))?;
+        camera.open_stream().map_err(map_err)?;
+        #[cfg(target_os = "macos")]
+        avf::unlock(&self.index);
+        self.camera = Some(camera);
+        self.applied = Some(f.clone());
+        self.active_format()
+    }
+
+    fn format_satisfied(&mut self, f: &FormatRequest) -> Result<bool> {
+        Ok(self
+            .applied
+            .as_ref()
+            .is_some_and(|applied| crate::backend::format_requests_equal(applied, f)))
+    }
+
+    fn grab(&mut self) -> Result<Frame> {
+        let buf = self.cam()?.frame().map_err(map_err)?;
+        let res = buf.resolution();
+        let (rgb, width, height) = frame_to_rgb(
+            buf.buffer(),
+            res.width_x,
+            res.height_y,
+            buf.source_frame_format(),
+        )?;
+        Ok(Frame {
+            rgb,
+            width,
+            height,
+            captured_at: Instant::now(),
+            // nokhwa exposes a media timestamp (Duration since stream start),
+            // not a wall-clock instant — freshness uses captured_at (plan §4).
+            timestamp: None,
+        })
+    }
+
+    fn close(&mut self) -> Result<()> {
+        if let Some(mut camera) = self.camera.take() {
+            if let Err(e) = camera.stop_stream() {
+                tracing::debug!(camera = %self.label, error = %e, "stop_stream failed");
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS control writes (direct AVFoundation)
+// ---------------------------------------------------------------------------
+
+/// nokhwa-bindings-macos 0.2.4's `set_control` sends getter selectors
+/// (`exposureMode:` instead of `setExposureMode:`) and never locks the device
+/// for configuration. The resulting Objective-C exception unwinds through an
+/// `extern "C"` shim and aborts the process on modern Rust. Every write we
+/// expose therefore goes through this module: correct selectors, explicit
+/// `lockForConfiguration`, and range checks *before* the call (an out-of-range
+/// zoom or bias also raises an exception, which we must never trigger).
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)] // objc 0.2's msg_send! probes `cargo-clippy`
+mod avf {
+    use super::{map_err, ControlValue, Error, Result};
+    use nokhwa::utils::CameraIndex;
+    use nokhwa_bindings_macos::AVCaptureDevice;
+    use objc::runtime::{Object, BOOL, YES};
+    use objc::{msg_send, sel, sel_impl};
+
+    const LOCKED: i64 = 0;
+    const AUTO: i64 = 1;
+    const CONTINUOUS: i64 = 2;
+
+    /// `CMTime` is ABI-stable: value / timescale seconds. Declared here to
+    /// avoid a direct core-media dependency just for this read.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CMTime {
+        value: i64,
+        timescale: i32,
+        flags: u32,
+        epoch: i64,
+    }
+
+    /// The configured capture rate (`activeVideoMinFrameDuration`), not the
+    /// maximum the format advertises.
+    pub(super) fn active_fps(index: &CameraIndex) -> Option<f64> {
+        let dev = AVCaptureDevice::new(index).ok()?;
+        let duration: CMTime = unsafe { msg_send![dev.inner(), activeVideoMinFrameDuration] };
+        if duration.value > 0 && duration.timescale > 0 {
+            Some(f64::from(duration.timescale) / duration.value as f64)
+        } else {
+            None
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Focus,
+        Exposure,
+        WhiteBalance,
+    }
+
+    impl Mode {
+        fn id(self) -> &'static str {
+            match self {
+                Mode::Focus => "focus_auto",
+                Mode::Exposure => "exposure_auto",
+                Mode::WhiteBalance => "whitebalance_auto",
+            }
+        }
+    }
+
+    pub(super) fn set_control(index: &CameraIndex, id: &str, value: &ControlValue) -> Result<()> {
+        let mut dev = AVCaptureDevice::new(index).map_err(map_err)?;
+        match id {
+            "focus_auto" => set_mode(&mut dev, Mode::Focus, value),
+            "exposure_auto" => set_mode(&mut dev, Mode::Exposure, value),
+            "whitebalance_auto" => set_mode(&mut dev, Mode::WhiteBalance, value),
+            "focus_manual" => set_focus_lens_position(&mut dev, value),
+            "zoom_digital" => set_zoom(&mut dev, value),
+            "exposure_target_bias" => set_exposure_bias(&mut dev, value),
+            // Readable but not writable through this backend yet: ISO and
+            // exposure duration need the custom-exposure CMTime API, and the
+            // boolean controls are device-managed. Reject honestly.
+            _ => Err(Error::NotExposedByBackend {
+                feature: id.to_string(),
+            }),
+        }
+    }
+
+    fn as_number(value: &ControlValue, id: &str) -> Result<f64> {
+        match value {
+            ControlValue::Int(i) => Ok(*i as f64),
+            ControlValue::Float(f) => Ok(*f),
+            _ => Err(Error::InvalidParam(format!(
+                "control '{id}' expects a number"
+            ))),
+        }
+    }
+
+    fn as_bool(value: &ControlValue, id: &str) -> Result<bool> {
+        match value {
+            ControlValue::Bool(b) => Ok(*b),
+            ControlValue::Int(i) => Ok(*i != 0),
+            _ => Err(Error::InvalidParam(format!(
+                "control '{id}' expects a boolean"
+            ))),
+        }
+    }
+
+    /// Release one `lockForConfiguration` held by this process.
+    ///
+    /// The bindings' `unlock()` only sends `unlockForConfiguration` when their
+    /// `locked` flag is set, and `lock()` never sets it — so every
+    /// `set_all`/`open_stream` leaves the device locked. We balance our own
+    /// locks and the two the bindings leak per opened stream directly.
+    pub(super) fn unlock(index: &CameraIndex) {
+        if let Ok(dev) = AVCaptureDevice::new(index) {
+            let _: () = unsafe { msg_send![dev.inner(), unlockForConfiguration] };
+        }
+    }
+
+    fn unlock_now(dev: &AVCaptureDevice) {
+        let _: () = unsafe { msg_send![dev.inner(), unlockForConfiguration] };
+    }
+
+    fn mode_supported(dev: &AVCaptureDevice, mode: Mode, value: i64) -> bool {
+        let inner = dev.inner();
+        let ok: BOOL = unsafe {
+            match mode {
+                Mode::Focus => msg_send![inner, isFocusModeSupported: value],
+                Mode::Exposure => msg_send![inner, isExposureModeSupported: value],
+                Mode::WhiteBalance => msg_send![inner, isWhiteBalanceModeSupported: value],
+            }
+        };
+        ok == YES
+    }
+
+    fn set_mode(dev: &mut AVCaptureDevice, mode: Mode, value: &ControlValue) -> Result<()> {
+        let on = as_bool(value, mode.id())?;
+        let target = if on {
+            if mode_supported(dev, mode, CONTINUOUS) {
+                CONTINUOUS
+            } else if mode_supported(dev, mode, AUTO) {
+                AUTO
+            } else {
+                return Err(Error::NotSupportedByCamera {
+                    control: mode.id().into(),
+                    reason: "neither continuous nor auto mode is supported".into(),
+                });
+            }
+        } else if mode_supported(dev, mode, LOCKED) {
+            LOCKED
+        } else {
+            return Err(Error::NotSupportedByCamera {
+                control: mode.id().into(),
+                reason: "locked mode is not supported".into(),
+            });
+        };
+        dev.lock().map_err(map_err)?;
+        let inner = dev.inner();
+        unsafe {
+            match mode {
+                Mode::Focus => {
+                    let _: () = msg_send![inner, setFocusMode: target];
+                }
+                Mode::Exposure => {
+                    let _: () = msg_send![inner, setExposureMode: target];
+                }
+                Mode::WhiteBalance => {
+                    let _: () = msg_send![inner, setWhiteBalanceMode: target];
+                }
+            }
+        }
+        unlock_now(dev);
+        Ok(())
+    }
+
+    fn set_focus_lens_position(dev: &mut AVCaptureDevice, value: &ControlValue) -> Result<()> {
+        let pos = as_number(value, "focus_manual")?;
+        if !(0.0..=1.0).contains(&pos) {
+            return Err(Error::OutOfRange {
+                control: "focus_manual".into(),
+                value: pos.to_string(),
+                range: "[0, 1]".into(),
+            });
+        }
+        let supported: BOOL =
+            unsafe { msg_send![dev.inner(), isLockingFocusWithCustomLensPositionSupported] };
+        if supported != YES {
+            return Err(Error::NotSupportedByCamera {
+                control: "focus_manual".into(),
+                reason: "locking focus with a custom lens position is not supported".into(),
+            });
+        }
+        dev.lock().map_err(map_err)?;
+        let _: () = unsafe {
+            msg_send![dev.inner(), setFocusModeLockedWithLensPosition: pos as f32 completionHandler: std::ptr::null_mut::<Object>()]
+        };
+        unlock_now(dev);
+        Ok(())
+    }
+
+    fn set_zoom(dev: &mut AVCaptureDevice, value: &ControlValue) -> Result<()> {
+        let factor = as_number(value, "zoom_digital")?;
+        let min: f64 = unsafe { msg_send![dev.inner(), minAvailableVideoZoomFactor] };
+        let max: f64 = unsafe { msg_send![dev.inner(), maxAvailableVideoZoomFactor] };
+        if !(min..=max).contains(&factor) {
+            return Err(Error::OutOfRange {
+                control: "zoom_digital".into(),
+                value: factor.to_string(),
+                range: format!("[{min}, {max}]"),
+            });
+        }
+        dev.lock().map_err(map_err)?;
+        let _: () = unsafe { msg_send![dev.inner(), setVideoZoomFactor: factor] };
+        unlock_now(dev);
+        Ok(())
+    }
+
+    fn set_exposure_bias(dev: &mut AVCaptureDevice, value: &ControlValue) -> Result<()> {
+        let bias = as_number(value, "exposure_target_bias")?;
+        let min: f32 = unsafe { msg_send![dev.inner(), minExposureTargetBias] };
+        let max: f32 = unsafe { msg_send![dev.inner(), maxExposureTargetBias] };
+        if !((min as f64)..=(max as f64)).contains(&bias) {
+            return Err(Error::OutOfRange {
+                control: "exposure_target_bias".into(),
+                value: bias.to_string(),
+                range: format!("[{min}, {max}]"),
+            });
+        }
+        dev.lock().map_err(map_err)?;
+        let _: () = unsafe {
+            msg_send![dev.inner(), setExposureTargetBias: bias as f32 completionHandler: std::ptr::null_mut::<Object>()]
+        };
+        unlock_now(dev);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pixel conversion (plan §4: YUY2/I420-style converted here; MJPEG via image)
+// ---------------------------------------------------------------------------
+
+fn frame_to_rgb(data: &[u8], w: u32, h: u32, fmt: FrameFormat) -> Result<(Vec<u8>, u32, u32)> {
+    let px = w as usize * h as usize;
+    match fmt {
+        FrameFormat::MJPEG => {
+            let img = image::load_from_memory(data)
+                .map_err(|e| Error::Backend(format!("mjpeg decode: {e}")))?;
+            let rgb = img.to_rgb8();
+            let (iw, ih) = (rgb.width(), rgb.height());
+            Ok((rgb.into_raw(), iw, ih))
+        }
+        FrameFormat::YUYV => {
+            if data.len() == px * 2 {
+                Ok((yuy2_to_rgb(data, w, h), w, h))
+            } else if data.len() == px * 3 / 2 {
+                // macOS labels 420v/420f bi-planar buffers as YUYV (bindings quirk).
+                Ok((nv12_to_rgb(data, w, h), w, h))
+            } else {
+                Err(Error::Backend(format!(
+                    "YUYV-labelled buffer has {} bytes for {w}x{h} (expected {} or {})",
+                    data.len(),
+                    px * 2,
+                    px * 3 / 2
+                )))
+            }
+        }
+        FrameFormat::NV12 => {
+            if data.len() < px * 3 / 2 {
+                return Err(Error::Backend(format!(
+                    "NV12 buffer has {} bytes for {w}x{h} (expected at least {})",
+                    data.len(),
+                    px * 3 / 2
+                )));
+            }
+            Ok((nv12_to_rgb(data, w, h), w, h))
+        }
+        FrameFormat::GRAY => {
+            if data.len() < px {
+                return Err(Error::Backend("gray buffer too small".into()));
+            }
+            let mut rgb = Vec::with_capacity(px * 3);
+            for &y in &data[..px] {
+                rgb.extend_from_slice(&[y, y, y]);
+            }
+            Ok((rgb, w, h))
+        }
+        FrameFormat::RAWRGB => {
+            if data.len() < px * 3 {
+                return Err(Error::Backend("rgb buffer too small".into()));
+            }
+            Ok((data[..px * 3].to_vec(), w, h))
+        }
+        FrameFormat::RAWBGR => {
+            if data.len() < px * 3 {
+                return Err(Error::Backend("bgr buffer too small".into()));
+            }
+            let mut rgb = data[..px * 3].to_vec();
+            for chunk in rgb.as_chunks_mut::<3>().0 {
+                chunk.swap(0, 2);
+            }
+            Ok((rgb, w, h))
+        }
+    }
+}
+
+#[inline]
+fn clamp_u8(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
+}
+
+/// BT.601 limited-range YUV → RGB (the 420v/yuvs convention).
+#[inline]
+fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
+    let c = i32::from(y) - 16;
+    let d = i32::from(u) - 128;
+    let e = i32::from(v) - 128;
+    [
+        clamp_u8((298 * c + 409 * e + 128) >> 8),
+        clamp_u8((298 * c - 100 * d - 208 * e + 128) >> 8),
+        clamp_u8((298 * c + 516 * d + 128) >> 8),
+    ]
+}
+
+fn yuy2_to_rgb(data: &[u8], _w: u32, _h: u32) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(data.len() / 2 * 3);
+    for chunk in data.as_chunks::<4>().0 {
+        let (y0, u, y1, v) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+        rgb.extend_from_slice(&yuv_to_rgb(y0, u, v));
+        rgb.extend_from_slice(&yuv_to_rgb(y1, u, v));
+    }
+    rgb
+}
+
+fn nv12_to_rgb(data: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let px = w_us * h_us;
+    let (y_plane, uv_plane) = data.split_at(px.min(data.len()));
+    let mut rgb = Vec::with_capacity(px * 3);
+    for row in 0..h_us {
+        for col in 0..w_us {
+            let y = *y_plane.get(row * w_us + col).unwrap_or(&16);
+            let uv_idx = (row / 2) * w_us + (col / 2) * 2;
+            let (u, v) = if uv_idx + 1 < uv_plane.len() {
+                (uv_plane[uv_idx], uv_plane[uv_idx + 1])
+            } else {
+                (128, 128)
+            };
+            rgb.extend_from_slice(&yuv_to_rgb(y, u, v));
+        }
+    }
+    rgb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_ids_roundtrip() {
+        let brightness_id = if cfg!(target_os = "macos") {
+            "iso"
+        } else {
+            "brightness"
+        };
+        for (known, id) in [
+            (KnownCameraControl::Brightness, brightness_id),
+            (KnownCameraControl::Exposure, "exposure_auto"),
+            (KnownCameraControl::Focus, "focus_auto"),
+            (KnownCameraControl::WhiteBalance, "whitebalance_auto"),
+            (KnownCameraControl::Zoom, "zoom_digital"),
+        ] {
+            assert_eq!(control_id(known), Some(id));
+            assert_eq!(known_from_id(id), Some(known));
+        }
+        assert_eq!(known_from_id("nope"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_control_ids_follow_real_semantics() {
+        // The bindings' enum names are misleading on macOS: Brightness is ISO,
+        // Gamma is exposure duration, Iris is the read-only lens aperture.
+        assert_eq!(control_id(KnownCameraControl::Brightness), Some("iso"));
+        assert_eq!(
+            control_id(KnownCameraControl::Gamma),
+            Some("exposure_duration")
+        );
+        assert_eq!(control_id(KnownCameraControl::Iris), Some("lens_aperture"));
+        assert_eq!(
+            control_id(KnownCameraControl::Other(1)),
+            Some("focus_manual")
+        );
+        assert_eq!(control_id(KnownCameraControl::Other(5)), Some("torch"));
+        assert_eq!(control_id(KnownCameraControl::Other(0)), None); // POI
+        assert_eq!(known_from_id("iso"), Some(KnownCameraControl::Brightness));
+        assert_eq!(known_from_id("torch"), Some(KnownCameraControl::Other(5)));
+    }
+
+    #[test]
+    fn fourcc_aliases() {
+        assert_eq!(parse_fourcc("MJPG").unwrap(), FrameFormat::MJPEG);
+        assert_eq!(parse_fourcc("mjpeg").unwrap(), FrameFormat::MJPEG);
+        assert_eq!(parse_fourcc("YUY2").unwrap(), FrameFormat::YUYV);
+        assert!(matches!(parse_fourcc("I420"), Err(Error::InvalidParam(_))));
+    }
+
+    #[test]
+    fn yuy2_conversion_neutral_chroma_is_gray() {
+        // Two pixels: Y=126 (≈ mid-gray after limited-range expansion), U=V=128.
+        let data = [126u8, 128, 126, 128];
+        let rgb = yuy2_to_rgb(&data, 2, 1);
+        assert_eq!(rgb.len(), 6);
+        let r = rgb[0];
+        assert!((r as i32 - 128).abs() <= 4, "expected near-gray, got {r}");
+        assert_eq!(rgb[0], rgb[1]);
+        assert_eq!(rgb[1], rgb[2]);
+    }
+
+    #[test]
+    fn nv12_conversion_neutral_chroma_is_gray() {
+        // 2x2: Y plane [126,126,126,126], UV plane [128,128].
+        let data = [126u8, 126, 126, 126, 128, 128];
+        let rgb = nv12_to_rgb(&data, 2, 2);
+        assert_eq!(rgb.len(), 12);
+        for px in rgb.as_chunks::<3>().0 {
+            assert!((px[0] as i32 - 128).abs() <= 4);
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+        }
+    }
+
+    #[test]
+    fn gray_expands_to_rgb() {
+        let data = [0u8, 128, 255, 64];
+        let rgb = frame_to_rgb(&data, 2, 2, FrameFormat::GRAY).unwrap().0;
+        assert_eq!(rgb, vec![0, 0, 0, 128, 128, 128, 255, 255, 255, 64, 64, 64]);
+    }
+
+    #[test]
+    fn rawbgr_swaps_channels() {
+        let data = [10u8, 20, 30, 40, 50, 60];
+        let rgb = frame_to_rgb(&data, 2, 1, FrameFormat::RAWBGR).unwrap().0;
+        assert_eq!(rgb, vec![30, 20, 10, 60, 50, 40]);
+    }
+
+    #[test]
+    fn yuyv_size_disambiguates_nv12() {
+        // 2x2 YUY2 = 8 bytes; 2x2 NV12 = 6 bytes. Both labelled YUYV.
+        let yuy2 = vec![126u8; 8];
+        assert_eq!(
+            frame_to_rgb(&yuy2, 2, 2, FrameFormat::YUYV)
+                .unwrap()
+                .0
+                .len(),
+            12
+        );
+        let nv12 = vec![126u8; 6];
+        assert_eq!(
+            frame_to_rgb(&nv12, 2, 2, FrameFormat::YUYV)
+                .unwrap()
+                .0
+                .len(),
+            12
+        );
+    }
+
+    #[test]
+    fn error_mapping() {
+        assert!(matches!(
+            map_err(NokhwaError::OpenDeviceError(
+                "0".into(),
+                "User denied camera permission".into()
+            )),
+            Error::TccDenied
+        ));
+        assert!(matches!(
+            map_err(NokhwaError::SetPropertyError {
+                property: "ExposureMode".into(),
+                value: "0".into(),
+                error: "Read Only".into()
+            }),
+            Error::NotSupportedByCamera { .. }
+        ));
+        assert!(matches!(
+            map_err(NokhwaError::SetPropertyError {
+                property: "Zoom".into(),
+                value: "9".into(),
+                error: "Failed to verify value".into()
+            }),
+            Error::OutOfRange { .. }
+        ));
+        assert!(matches!(
+            map_err(NokhwaError::ReadFrameError("timeout".into())),
+            Error::GrabTimeout
+        ));
+    }
+}

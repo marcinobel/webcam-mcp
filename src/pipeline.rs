@@ -492,7 +492,10 @@ mod tests {
         s.grab_failures_left = 2;
         let req = CaptureRequest::default();
         let out = run_capture(&mut s, false, &req, &cold_cfg(100)).unwrap();
-        assert!(s.grab_count >= 3);
+        assert_eq!(
+            s.grab_failures_left, 0,
+            "both transient failures must be retried before the frame is accepted"
+        );
         assert_eq!(out.frame.height, 48);
     }
 

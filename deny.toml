@@ -1,7 +1,12 @@
 # cargo-deny configuration (plan §4.2). Run: cargo deny check
 [advisories]
 yanked = "deny"
-ignore = []
+ignore = [
+    # chrono is unmaintained (RUSTSEC-2026-0543) with no safe upgrade. It is
+    # pulled in by rmcp and schemars, so dropping our direct use would not
+    # remove it. Revisit when those crates move off chrono.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained; no safe upgrade, transitively required by rmcp and schemars" },
+]
 
 [licenses]
 # The project is MIT OR Apache-2.0; dependencies use these common licenses.

@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cd *)",
+      "Bash(git fetch *)",
+      "Bash(tail *)",
+      "Bash(echo *)",
+      "Bash(git status *)",
+      "Bash(head *)",
+      "Bash(git worktree *)",
+      "Bash(git *)",
+      "Bash(gh *)",
+      "Bash(stat *)",
+      "Bash(ls *)",
+      "Bash(du *)",
+      "Bash(then *)",
+      "Bash(else *)",
+      "Bash(fi)",
+      "Bash(do *)",
+      "Bash(done)",
+      "Bash(cargo fmt *)",
+      "Bash(cargo clippy *)",
+      "Bash(cargo test)"
+    ]
+  },
+  "$version": 4
+}

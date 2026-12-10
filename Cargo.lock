@@ -1063,6 +1063,7 @@ dependencies = [
  "flume",
  "nokhwa-core",
  "objc",
+ "objc_exception",
  "once_cell",
 ]
 

@@ -19,10 +19,18 @@ pub struct Region {
     pub height: u32,
 }
 
-/// One PNG in the confined captures directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+    Video,
+}
+
+/// One PNG or MP4 in the confined captures directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct CaptureFile {
     pub name: String,
+    pub kind: MediaKind,
     pub bytes: u64,
     /// Modification time in milliseconds since the Unix epoch (0 if unknown).
     pub modified_ms: u64,
@@ -264,8 +272,37 @@ impl CaptureDir {
         Ok(final_path)
     }
 
-    /// List PNGs newest first. A missing directory is an empty list, not an
-    /// error (the captures dir is created lazily on the first save).
+    /// Paths for an MP4 being recorded: a `.partial.mp4` temp file and the
+    /// final `.mp4` name. The temp is removed first so a stale recording
+    /// cannot block the writer.
+    pub fn video_paths(&self, stem: &str) -> Result<(PathBuf, PathBuf)> {
+        validate_stem(stem)?;
+        create_private_dir(&self.root)?;
+        let root = std::fs::canonicalize(&self.root)
+            .map_err(|e| Error::Backend(format!("canonicalize {}: {e}", self.root.display())))?;
+        let tmp = root.join(format!("{stem}.partial.mp4"));
+        let _ = std::fs::remove_file(&tmp);
+        let final_path = root.join(format!("{stem}.mp4"));
+        Ok((tmp, final_path))
+    }
+
+    /// Finalize a recorded MP4: enforce 0600 and atomically rename it into the
+    /// captures directory. Returns the final path.
+    pub fn commit_video(&self, tmp: &Path, final_path: &Path) -> Result<PathBuf> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+                Error::Backend(format!("set permissions on {}: {e}", tmp.display()))
+            })?;
+        }
+        std::fs::rename(tmp, final_path)
+            .map_err(|e| Error::Backend(format!("rename {}: {e}", final_path.display())))?;
+        Ok(final_path.to_path_buf())
+    }
+
+    /// List PNGs and MP4s newest first. A missing directory is an empty list,
+    /// not an error (the captures dir is created lazily on the first save).
     pub fn list(&self, limit: usize) -> Result<(Vec<CaptureFile>, usize)> {
         let entries = match std::fs::read_dir(&self.root) {
             Ok(e) => e,
@@ -287,9 +324,16 @@ impl CaptureDir {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || !name.ends_with(".png") {
+            if name.starts_with('.') || name.contains(".partial.") {
                 continue;
             }
+            let kind = if name.ends_with(".png") {
+                MediaKind::Image
+            } else if name.ends_with(".mp4") {
+                MediaKind::Video
+            } else {
+                continue;
+            };
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
@@ -301,6 +345,7 @@ impl CaptureDir {
                 .unwrap_or(0);
             files.push(CaptureFile {
                 name,
+                kind,
                 bytes: meta.len(),
                 modified_ms,
             });
@@ -315,13 +360,33 @@ impl CaptureDir {
         Ok((files, total))
     }
 
-    /// Delete one PNG by file name. Paths, hidden names, symlinks, and
-    /// non-PNG files are rejected; a missing file returns `false`.
+    /// Resolve a listed media file name to a confined path. Symlinks and
+    /// non-media names are rejected; a missing file is `invalid_param`.
+    pub fn path_for(&self, name: &str) -> Result<PathBuf> {
+        validate_stem(name)?;
+        if !name.ends_with(".png") && !name.ends_with(".mp4") {
+            return Err(Error::InvalidParam(
+                "capture name must end with .png or .mp4".into(),
+            ));
+        }
+        let path = self.root.join(name);
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| Error::InvalidParam(format!("capture '{name}' is not available: {e}")))?;
+        if !meta.file_type().is_file() {
+            return Err(Error::InvalidParam(format!(
+                "capture '{name}' is not a regular file"
+            )));
+        }
+        Ok(path)
+    }
+
+    /// Delete one PNG/MP4 by file name. Paths, hidden names, symlinks, and
+    /// other extensions are rejected; a missing file returns `false`.
     pub fn delete(&self, name: &str) -> Result<bool> {
         validate_stem(name)?;
-        if !name.ends_with(".png") {
+        if !name.ends_with(".png") && !name.ends_with(".mp4") {
             return Err(Error::InvalidParam(
-                "capture name must end with .png".into(),
+                "capture name must end with .png or .mp4".into(),
             ));
         }
         let path = self.root.join(name);
@@ -547,6 +612,59 @@ mod tests {
         assert!(!cd.delete(&files[0].name).unwrap());
         assert!(cd.delete("../evil.png").is_err());
         assert!(cd.delete("not-a-png.txt").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_paths_commit_and_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("video");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cd = CaptureDir::new(dir.clone()).unwrap();
+        let (tmp, _final_path) = cd.video_paths("clip").unwrap();
+        assert!(tmp.ends_with("clip.partial.mp4"));
+        // A stale partial from an interrupted recording is removed first.
+        std::fs::write(&tmp, b"stale").unwrap();
+        let (tmp, final_path) = cd.video_paths("clip").unwrap();
+        assert!(!tmp.exists());
+        std::fs::write(&tmp, b"mp4").unwrap();
+        // Partial recordings never appear in the history.
+        let (files, total) = cd.list(10).unwrap();
+        assert_eq!(total, 0, "{files:?}");
+        let p = cd.commit_video(&tmp, &final_path).unwrap();
+        assert_eq!(p, final_path);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let (files, total) = cd.list(10).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(files[0].kind, MediaKind::Video);
+        assert!(cd.delete(&files[0].name).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_path_for_rejects_traversal_and_symlinks() {
+        let dir = temp_dir("video-path");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cd = CaptureDir::new(dir.clone()).unwrap();
+        let (tmp, final_path) = cd.video_paths("clip").unwrap();
+        std::fs::write(&tmp, b"mp4").unwrap();
+        cd.commit_video(&tmp, &final_path).unwrap();
+        let name = final_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(cd.path_for(&name).unwrap().exists());
+        assert!(cd.path_for("../clip.mp4").is_err());
+        assert!(cd.path_for("clip.txt").is_err());
+        let link = dir.join("link.mp4");
+        std::os::unix::fs::symlink(&final_path, &link).unwrap();
+        assert!(cd.path_for("link.mp4").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

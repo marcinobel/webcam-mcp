@@ -11,7 +11,8 @@ pub mod mock;
 pub mod nokhwa;
 
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -191,6 +192,32 @@ pub struct CameraDescriptor {
     pub human_name: String,
 }
 
+/// One video recording request. The session writes the MP4 to `path`; the
+/// registry keeps the camera reserved for the whole recording.
+#[derive(Debug, Clone)]
+pub struct VideoRequest {
+    pub path: PathBuf,
+    pub duration: Duration,
+    /// Convergence before the first recorded frame.
+    pub settle: Duration,
+    pub lock_exposure: bool,
+}
+
+/// Metadata read back from the finalized MP4.
+#[derive(Debug, Clone)]
+pub struct VideoRecording {
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    /// Whether the session was warm when recording started.
+    pub warm: bool,
+    /// Whether exposure was locked by this recording.
+    pub exposure_locked: bool,
+    /// Why the lock did not apply, when it was requested but failed.
+    pub exposure_lock_reason: Option<String>,
+}
+
 /// One captured frame.
 ///
 /// `timestamp` is the wall-clock capture instant where the backend provides a
@@ -265,7 +292,7 @@ pub trait CameraBackend: Send + Sync {
 /// `spawn_blocking` for the duration of a capture (plan §5 execution model).
 pub trait CameraSession: Send {
     fn active_format(&mut self) -> Result<ActiveFormat>;
-    fn controls(&self) -> Result<Vec<ControlDescriptor>>;
+    fn controls(&mut self) -> Result<Vec<ControlDescriptor>>;
     /// Validate type + range against the advertised descriptor; reject honestly
     /// with the §4 error enum — never emulate silently (plan §6).
     fn set_control(&mut self, id: &str, value: ControlValue) -> Result<()>;
@@ -285,6 +312,13 @@ pub trait CameraSession: Send {
     /// newly delivered frame. Default: one grab.
     fn flush(&mut self) -> Result<()> {
         self.grab().map(|_| ())
+    }
+    /// Record a short MP4. The default is honest absence; the macOS backend
+    /// opens a dedicated recording session after closing its warm session.
+    fn record_video(&mut self, _req: &VideoRequest) -> Result<VideoRecording> {
+        Err(Error::NotExposedByBackend {
+            feature: "capture_video".into(),
+        })
     }
     fn close(&mut self) -> Result<()>;
 }

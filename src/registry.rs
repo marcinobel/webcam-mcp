@@ -594,6 +594,22 @@ impl Registry {
         .await
     }
 
+    /// Like [`capture_settling_with_format`](Self::capture_settling_with_format)
+    /// but the closure returns the settled bit to store. Used by operations
+    /// that close/reopen the session themselves (video recording).
+    pub async fn capture_settling_with_format_state<T, F>(
+        &self,
+        reference: &str,
+        format: Option<FormatRequest>,
+        f: F,
+    ) -> Result<(T, bool)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut dyn CameraSession, bool) -> Result<(T, bool)> + Send + 'static,
+    {
+        self.capture_inner_settled(reference, format, f).await
+    }
+
     /// Core take-out protocol. The closure returns the value plus the settled
     /// bit to store when the session is reinserted, so a mutation that
     /// invalidates warmth is committed atomically with the reinsert.

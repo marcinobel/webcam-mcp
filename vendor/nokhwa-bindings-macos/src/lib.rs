@@ -90,6 +90,8 @@ mod internal {
 
             pub fn CMTimeMake(value: i64, scale: i32) -> CMTime;
 
+            pub fn CMTimeGetSeconds(time: CMTime) -> f64;
+
             pub fn CMBlockBufferGetDataLength(theBuffer: CMBlockBufferRef) -> std::os::raw::c_int;
 
             pub fn CMBlockBufferCopyDataBytes(
@@ -145,6 +147,30 @@ mod internal {
             pub y: CGFloat,
         }
 
+        /// CoreGraphics uses `double` for CGFloat on 64-bit macOS. The
+        /// existing `CGPoint`/`CGFloat` in this vendored crate predates that
+        /// distinction; new CoreGraphics calls use these explicitly.
+        #[repr(C)]
+        #[derive(Clone, Debug, PartialEq, PartialOrd)]
+        pub struct CGSize64 {
+            pub width: f64,
+            pub height: f64,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Debug, PartialEq, PartialOrd)]
+        pub struct CGRect64 {
+            pub origin: CGPoint64,
+            pub size: CGSize64,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Debug, PartialEq, PartialOrd)]
+        pub struct CGPoint64 {
+            pub x: f64,
+            pub y: f64,
+        }
+
         #[repr(C)]
         #[derive(Debug, Copy, Clone)]
         pub struct __CVBuffer {
@@ -190,6 +216,7 @@ mod internal {
             pub static AVVideoWidthKey: NSString;
             pub static AVVideoHeightKey: NSString;
             pub static AVVideoExpectedSourceFrameRateKey: NSString;
+            pub static AVFileTypeMPEG4: NSString;
 
             pub static AVMediaTypeVideo: AVMediaType;
             pub static AVMediaTypeAudio: AVMediaType;
@@ -212,10 +239,12 @@ mod internal {
     use crate::core_media::{
         dispatch_queue_create, AVCaptureExposureDurationCurrent,
         AVCaptureExposureTargetBiasCurrent, AVCaptureISOCurrent, AVCaptureWhiteBalanceGains,
-        AVMediaTypeAudio, AVMediaTypeClosedCaption, AVMediaTypeDepthData, AVMediaTypeMetadata,
+        AVMediaTypeAudio, AVMediaTypeClosedCaption, AVMediaTypeDepthData,
+        AVMediaTypeMetadata,
         AVMediaTypeMetadataObject, AVMediaTypeMuxed, AVMediaTypeSubtitle, AVMediaTypeText,
-        AVMediaTypeTimecode, AVMediaTypeVideo, CGPoint, CMSampleBufferGetImageBuffer,
-        CMTimeMake, CMVideoFormatDescriptionGetDimensions, CVImageBufferRef,
+        AVMediaTypeTimecode, AVMediaTypeVideo, CGPoint, CGPoint64, CGRect64, CGSize64,
+        CMSampleBufferGetImageBuffer, CMTimeGetSeconds, CMTimeMake,
+        CMVideoFormatDescriptionGetDimensions, CVImageBufferRef,
         CVPixelBufferGetBaseAddress,
         CVPixelBufferGetDataSize, CVPixelBufferLockBaseAddress, CVPixelBufferUnlockBaseAddress,
         NSObject, OSType,
@@ -875,7 +904,8 @@ mod internal {
         [pub AVFrameRateRange],
         [pub AVCaptureDeviceDiscoverySession],
         [pub AVCaptureDeviceInput],
-        [pub AVCaptureSession]
+        [pub AVCaptureSession],
+        [pub AVCaptureMovieFileOutput]
     }
 
     impl Drop for AVCaptureDeviceInput {
@@ -2741,6 +2771,432 @@ mod internal {
         }
     }
 
+    #[link(name = "Foundation", kind = "framework")]
+    extern "C" {
+        fn NSProtocolFromString(name: *mut Object) -> *const Protocol;
+    }
+
+    static MOVIE_DELEGATE_CLASS: Lazy<&'static Class> = Lazy::new(|| {
+        let mut decl =
+            ClassDecl::new("WebcamMovieRecordingDelegate", class!(NSObject)).unwrap();
+        decl.add_ivar::<*const c_void>("_sender");
+        decl.add_ivar::<*const c_void>("_started");
+
+        extern "C" fn did_start(
+            this: &mut Object,
+            _: Sel,
+            _: *mut Object,
+            _: *mut Object,
+            _: *mut Object,
+        ) {
+            let ptr: *const c_void = unsafe { *this.get_ivar("_started") };
+            if !ptr.is_null() {
+                let started = unsafe {
+                    &*(ptr as *const std::sync::Arc<std::sync::atomic::AtomicBool>)
+                };
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        extern "C" fn did_finish(
+            this: &mut Object,
+            _: Sel,
+            _: *mut Object,
+            _: *mut Object,
+            _: *mut Object,
+            error: *mut Object,
+        ) {
+            let ptr: *const c_void = unsafe { *this.get_ivar("_sender") };
+            if !ptr.is_null() {
+                let sender = unsafe { &*(ptr as *const Sender<Result<(), String>>) };
+                let result = if error.is_null() {
+                    Ok(())
+                } else {
+                    Err(ns_error_message(error))
+                };
+                let _ = sender.send(result);
+            }
+        }
+
+        extern "C" fn delegate_dealloc(this: &mut Object, _: Sel) {
+            unsafe {
+                let ptr: *const c_void = *this.get_ivar("_sender");
+                if !ptr.is_null() {
+                    drop(Box::from_raw(ptr as *mut Sender<Result<(), String>>));
+                    this.set_ivar("_sender", std::ptr::null::<c_void>());
+                }
+                let ptr: *const c_void = *this.get_ivar("_started");
+                if !ptr.is_null() {
+                    drop(Box::from_raw(
+                        ptr as *mut std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    ));
+                    this.set_ivar("_started", std::ptr::null::<c_void>());
+                }
+                let _: () = msg_send![super(this, class!(NSObject)), dealloc];
+            }
+        }
+
+        unsafe {
+            decl.add_method(
+                sel!(captureOutput:didFinishRecordingToOutputFileAtURL:fromConnections:error:),
+                did_finish
+                    as extern "C" fn(
+                        &mut Object,
+                        Sel,
+                        *mut Object,
+                        *mut Object,
+                        *mut Object,
+                        *mut Object,
+                    ),
+            );
+            decl.add_method(
+                sel!(captureOutput:didStartRecordingToOutputFileAtURL:fromConnections:),
+                did_start
+                    as extern "C" fn(
+                        &mut Object,
+                        Sel,
+                        *mut Object,
+                        *mut Object,
+                        *mut Object,
+                    ),
+            );
+            decl.add_method(
+                sel!(dealloc),
+                delegate_dealloc as extern "C" fn(&mut Object, Sel),
+            );
+            if let Some(protocol) = Protocol::get("AVCaptureFileOutputRecordingDelegate") {
+                decl.add_protocol(protocol);
+            }
+        }
+        let registered = decl.register();
+        // `objc_getProtocol` misses protocols whose defining framework has not
+        // been loaded yet. AVFoundation validates the recording delegate, so
+        // ask Foundation for the protocol and declare conformance directly.
+        if Protocol::get("AVCaptureFileOutputRecordingDelegate").is_none() {
+            let name = str_to_nsstr("AVCaptureFileOutputRecordingDelegate");
+            let protocol = unsafe { NSProtocolFromString(name) };
+            ns_release(name);
+            if !protocol.is_null() {
+                unsafe {
+                    objc::runtime::class_addProtocol(
+                        registered as *const Class as *mut Class,
+                        protocol,
+                    );
+                }
+            }
+        }
+        registered
+    });
+
+    pub struct MovieRecordingDelegate {
+        inner: *mut Object,
+    }
+
+    impl MovieRecordingDelegate {
+        /// Returns the delegate, the finish signal, and a flag set when the
+        /// output actually starts writing samples (which can be over a second
+        /// after `startRecording` on a UVC camera).
+        pub fn new() -> (
+            Self,
+            Receiver<Result<(), String>>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) {
+            let (tx, rx) = flume::bounded(1);
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let boxed = Box::into_raw(Box::new(tx)) as *const c_void;
+            let boxed_started =
+                Box::into_raw(Box::new(std::sync::Arc::clone(&started))) as *const c_void;
+            let obj: *mut Object = unsafe { msg_send![*MOVIE_DELEGATE_CLASS, new] };
+            unsafe {
+                (*obj).set_ivar("_sender", boxed);
+                (*obj).set_ivar("_started", boxed_started);
+            }
+            (Self { inner: obj }, rx, started)
+        }
+    }
+
+    impl Drop for MovieRecordingDelegate {
+        fn drop(&mut self) {
+            unsafe {
+                let _: () = msg_send![self.inner, release];
+            }
+        }
+    }
+
+    impl AVCaptureMovieFileOutput {
+        pub fn new() -> Self {
+            let inner: *mut Object = unsafe { msg_send![class!(AVCaptureMovieFileOutput), new] };
+            Self { inner }
+        }
+
+        /// Record the session's video to `path`. The delegate must stay alive
+        /// until the finish callback; `stop_recording` ends the file.
+        ///
+        /// Uses the two-argument form: this macOS ships an
+        /// `AVCaptureMovieFileOutput` that responds only to
+        /// `startRecordingToOutputFileURL:recordingDelegate:` and raises
+        /// `unrecognized selector` for the newer `outputFileType:` variant.
+        /// The container follows the URL's `.mp4` extension.
+        pub fn start_recording(
+            &self,
+            path: &str,
+            delegate: &MovieRecordingDelegate,
+        ) -> Result<(), NokhwaError> {
+            let ns_path = str_to_nsstr(path);
+            let url_alloc: *mut Object = unsafe { msg_send![class!(NSURL), alloc] };
+            let url: *mut Object = unsafe { msg_send![url_alloc, initFileURLWithPath: ns_path] };
+            ns_release(ns_path);
+            // The `msg_send!` macro catches exceptions but discards the
+            // reason. Call `objc_msgSend` directly so the caught NSException
+            // can be inspected and reported as a tool error.
+            extern "C" {
+                fn objc_msgSend();
+            }
+            type StartRecording =
+                unsafe extern "C" fn(*mut Object, Sel, *mut Object, *mut Object);
+            let send: StartRecording = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            let result = unsafe {
+                objc_exception::r#try(|| {
+                    send(
+                        self.inner,
+                        sel!(startRecordingToOutputFileURL:recordingDelegate:),
+                        url,
+                        delegate.inner,
+                    );
+                })
+            };
+            ns_release(url);
+            match result {
+                Ok(()) => Ok(()),
+                Err(exception) => {
+                    let exception = exception as *mut Object;
+                    let name: *mut Object = unsafe { msg_send![exception, name] };
+                    let reason: *mut Object = unsafe { msg_send![exception, reason] };
+                    let message = format!(
+                        "startRecording raised {}: {}",
+                        nsstr_to_str(name),
+                        nsstr_to_str(reason)
+                    );
+                    ns_release(exception);
+                    Err(NokhwaError::OpenStreamError(message))
+                }
+            }
+        }
+
+        pub fn stop_recording(&self) {
+            unsafe {
+                let _: () = msg_send![self.inner, stopRecording];
+            }
+        }
+    }
+
+    impl Drop for AVCaptureMovieFileOutput {
+        fn drop(&mut self) {
+            unsafe {
+                let _: () = msg_send![self.inner, release];
+            }
+        }
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGImageGetWidth(image: *mut Object) -> usize;
+        fn CGImageGetHeight(image: *mut Object) -> usize;
+        fn CGImageRelease(image: *mut Object);
+        fn CGColorSpaceCreateDeviceRGB() -> *mut Object;
+        fn CGColorSpaceRelease(space: *mut Object);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut Object,
+            bitmap_info: u32,
+        ) -> *mut Object;
+        fn CGContextDrawImage(context: *mut Object, rect: CGRect64, image: *mut Object);
+        fn CGContextRelease(context: *mut Object);
+    }
+
+    const KCG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const KCG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct VideoInfo {
+        pub duration_ms: u64,
+        pub width: u32,
+        pub height: u32,
+        pub fps: f64,
+        /// Whether exposure was successfully locked before recording.
+        pub exposure_locked: bool,
+        /// Why the lock did not apply, when it was requested but failed.
+        pub exposure_lock_reason: Option<String>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct ExtractedFrame {
+        pub timestamp_ms: u64,
+        pub width: u32,
+        pub height: u32,
+        /// RGB24, row-major.
+        pub rgb: Vec<u8>,
+    }
+
+    fn file_url(path: &str) -> *mut Object {
+        let ns_path = str_to_nsstr(path);
+        let url: *mut Object =
+            unsafe { msg_send![class!(NSURL), fileURLWithPath: ns_path] };
+        ns_release(ns_path);
+        url
+    }
+
+    /// Read duration, dimensions, and nominal frame rate from an MP4/MOV.
+    pub fn probe_video(path: &str) -> Result<VideoInfo, NokhwaError> {
+        unsafe {
+            objc::rc::autoreleasepool(|| {
+                let url = file_url(path);
+                let asset: *mut Object = msg_send![
+                    class!(AVURLAsset),
+                    URLAssetWithURL:url
+                    options:nil
+                ];
+                if asset.is_null() {
+                    return Err(NokhwaError::OpenStreamError(
+                        "AVURLAsset returned nil".to_string(),
+                    ));
+                }
+                let duration: CMTime = msg_send![asset, duration];
+                let duration_ms = (CMTimeGetSeconds(duration) * 1000.0).max(0.0) as u64;
+                let media = unsafe { AVMediaTypeVideo.clone() }.0;
+                let tracks: *mut Object = msg_send![asset, tracksWithMediaType:media];
+                let count: NSUInteger = msg_send![tracks, count];
+                if count == 0 {
+                    return Err(NokhwaError::OpenStreamError(
+                        "video has no video track".to_string(),
+                    ));
+                }
+                let track: *mut Object = msg_send![tracks, objectAtIndex:0];
+                let size: CGSize64 = msg_send![track, naturalSize];
+                let fps: f32 = msg_send![track, nominalFrameRate];
+                Ok(VideoInfo {
+                    duration_ms,
+                    width: size.width.max(0.0) as u32,
+                    height: size.height.max(0.0) as u32,
+                    fps: f64::from(fps),
+                    exposure_locked: false,
+                    exposure_lock_reason: None,
+                })
+            })
+        }
+    }
+
+    /// Decode frames at the requested millisecond timestamps, downscaled so
+    /// the longest edge is at most `max_width`.
+    pub fn extract_video_frames(
+        path: &str,
+        times_ms: &[u64],
+        max_width: u32,
+    ) -> Result<Vec<ExtractedFrame>, NokhwaError> {
+        unsafe {
+            objc::rc::autoreleasepool(|| {
+                let url = file_url(path);
+                let asset: *mut Object = msg_send![
+                    class!(AVURLAsset),
+                    URLAssetWithURL:url
+                    options:nil
+                ];
+                if asset.is_null() {
+                    return Err(NokhwaError::OpenStreamError(
+                        "AVURLAsset returned nil".to_string(),
+                    ));
+                }
+                let generator: *mut Object = msg_send![
+                    class!(AVAssetImageGenerator),
+                    assetImageGeneratorWithAsset:asset
+                ];
+                let _: () = msg_send![generator, setAppliesPreferredTrackTransform:YES];
+                // The default tolerance is +infinity, which snaps every
+                // request to the nearest keyframe (all frames come back
+                // identical). Ask for the exact time instead.
+                let zero = CMTimeMake(0, 1);
+                let _: () = msg_send![generator, setRequestedTimeToleranceBefore:zero];
+                let _: () = msg_send![generator, setRequestedTimeToleranceAfter:zero];
+                let max = CGSize64 {
+                    width: f64::from(max_width),
+                    height: f64::from(max_width),
+                };
+                let _: () = msg_send![generator, setMaximumSize:max];
+
+                let mut frames = Vec::with_capacity(times_ms.len());
+                for &ms in times_ms {
+                    let time = CMTimeMake(ms as i64, 1000);
+                    let mut actual = CMTimeMake(0, 1);
+                    let mut error: *mut Object = std::ptr::null_mut();
+                    let image: *mut Object = msg_send![
+                        generator,
+                        copyCGImageAtTime:time
+                        actualTime:&mut actual
+                        error:&mut error
+                    ];
+                    if image.is_null() {
+                        return Err(NokhwaError::OpenStreamError(format!(
+                            "frame at {ms} ms: {}",
+                            ns_error_message(error)
+                        )));
+                    }
+                    let w = CGImageGetWidth(image);
+                    let h = CGImageGetHeight(image);
+                    let mut rgba = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+                    let space = CGColorSpaceCreateDeviceRGB();
+                    let context = CGBitmapContextCreate(
+                        rgba.as_mut_ptr().cast::<c_void>(),
+                        w,
+                        h,
+                        8,
+                        w * 4,
+                        space,
+                        KCG_IMAGE_ALPHA_PREMULTIPLIED_LAST | KCG_BITMAP_BYTE_ORDER_32_BIG,
+                    );
+                    if context.is_null() {
+                        CGColorSpaceRelease(space);
+                        CGImageRelease(image);
+                        return Err(NokhwaError::OpenStreamError(
+                            "CGBitmapContextCreate failed".to_string(),
+                        ));
+                    }
+                    CGContextDrawImage(
+                        context,
+                        CGRect64 {
+                            origin: CGPoint64 { x: 0.0, y: 0.0 },
+                            size: CGSize64 {
+                                width: w as f64,
+                                height: h as f64,
+                            },
+                        },
+                        image,
+                    );
+                    CGContextRelease(context);
+                    CGColorSpaceRelease(space);
+                    CGImageRelease(image);
+
+                    let mut rgb = Vec::with_capacity(w.saturating_mul(h).saturating_mul(3));
+                    for px in rgba.chunks_exact(4) {
+                        rgb.push(px[0]);
+                        rgb.push(px[1]);
+                        rgb.push(px[2]);
+                    }
+                    frames.push(ExtractedFrame {
+                        timestamp_ms: ms,
+                        width: w as u32,
+                        height: h as u32,
+                        rgb,
+                    });
+                }
+                Ok(frames)
+            })
+        }
+    }
+
     impl AVCaptureSession {
         pub fn new() -> Self {
             AVCaptureSession::default()
@@ -2793,6 +3249,30 @@ mod internal {
         }
 
         pub fn remove_output(&self, output: &AVCaptureVideoDataOutput) {
+            unsafe { msg_send![self.inner, removeOutput:output.inner] }
+        }
+
+        pub fn can_add_movie_output(&self, output: &AVCaptureMovieFileOutput) -> bool {
+            let result: BOOL = unsafe { msg_send![self.inner, canAddOutput:output.inner] };
+            result == YES
+        }
+
+        pub fn add_movie_output(
+            &self,
+            output: &AVCaptureMovieFileOutput,
+        ) -> Result<(), NokhwaError> {
+            if self.can_add_movie_output(output) {
+                let _: () = unsafe { msg_send![self.inner, addOutput:output.inner] };
+                return Ok(());
+            }
+            Err(NokhwaError::SetPropertyError {
+                property: "AVCaptureMovieFileOutput".to_string(),
+                value: "add new output".to_string(),
+                error: "Rejected".to_string(),
+            })
+        }
+
+        pub fn remove_movie_output(&self, output: &AVCaptureMovieFileOutput) {
             unsafe { msg_send![self.inner, removeOutput:output.inner] }
         }
 

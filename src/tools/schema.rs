@@ -33,6 +33,12 @@ pub const FOURCC_MAX: usize = 8;
 pub const CAPTURE_MANY_MAX: usize = 8;
 pub const CAPTURE_SEQUENCE_MAX: u32 = 8;
 pub const SEQUENCE_INTERVAL_MAX: u64 = 2_000;
+pub const VIDEO_DURATION_DEFAULT: u64 = 3_000;
+pub const VIDEO_DURATION_MIN: u64 = 500;
+pub const VIDEO_DURATION_MAX: u64 = 30_000;
+pub const VIDEO_FRAMES_DEFAULT: u32 = 3;
+pub const VIDEO_FRAMES_MAX: u32 = 4;
+pub const VIDEO_FRAME_WIDTH_DEFAULT: u32 = 640;
 pub const LABEL_MAX: usize = 64;
 pub const WAIT_TIMEOUT_DEFAULT: u64 = 10_000;
 pub const WAIT_TIMEOUT_MAX: u64 = 60_000;
@@ -84,6 +90,18 @@ fn default_wait_inline_width() -> Option<u32> {
 
 fn default_sequence_interval() -> Option<u64> {
     Some(0)
+}
+
+fn default_video_duration() -> Option<u64> {
+    Some(VIDEO_DURATION_DEFAULT)
+}
+
+fn default_video_frames() -> Option<u32> {
+    Some(VIDEO_FRAMES_DEFAULT)
+}
+
+fn default_video_frame_width() -> Option<u32> {
+    Some(VIDEO_FRAME_WIDTH_DEFAULT)
 }
 
 fn validate_camera_ref(camera: &str) -> crate::backend::Result<()> {
@@ -669,6 +687,250 @@ pub struct CaptureSequenceOutput {
 }
 
 // ---------------------------------------------------------------------------
+// capture_video / video frames
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CaptureVideoArgs {
+    /// Camera reference: registry name, unique id, human-name substring, label, or index.
+    pub camera: String,
+    /// Clip length in milliseconds (default 3000, 500..=30000).
+    #[serde(default)]
+    #[schemars(default = "default_video_duration", range(min = 500, max = 30000))]
+    pub duration_ms: Option<u64>,
+    /// Requested video format; omitted fields keep the current/backend choice.
+    #[serde(default)]
+    pub format: Option<FormatRequest>,
+    /// Convergence before recording starts (default 4500 ms).
+    #[serde(default)]
+    #[schemars(default = "default_settle_ms", range(min = 0, max = 30000))]
+    pub settle_ms: Option<u64>,
+    /// Lock exposure before recording (default true).
+    #[serde(default)]
+    #[schemars(default = "default_true")]
+    pub lock_exposure: Option<bool>,
+    /// Extract inline keyframes after recording (default true).
+    #[serde(default)]
+    #[schemars(default = "default_true")]
+    pub include_frames: Option<bool>,
+    /// Keyframes to extract, 1..=4 (default 3).
+    #[serde(default)]
+    #[schemars(default = "default_video_frames", range(min = 1, max = 4))]
+    pub frame_count: Option<u32>,
+    /// Inline keyframe width (default 640; never upscales).
+    #[serde(default)]
+    #[schemars(default = "default_video_frame_width", range(min = 64, max = 3840))]
+    pub max_inline_width: Option<u32>,
+}
+
+impl CaptureVideoArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        validate_camera_ref(&self.camera)?;
+        validate_format(self.format.as_ref())?;
+        validate_settle(self.settle_ms)?;
+        if let Some(ms) = self.duration_ms {
+            if !(VIDEO_DURATION_MIN..=VIDEO_DURATION_MAX).contains(&ms) {
+                return Err(invalid(format!(
+                    "duration_ms must be in [{VIDEO_DURATION_MIN}, {VIDEO_DURATION_MAX}], got {ms}"
+                )));
+            }
+        }
+        if let Some(count) = self.frame_count {
+            if !(1..=VIDEO_FRAMES_MAX).contains(&count) {
+                return Err(invalid(format!(
+                    "frame_count must be in [1, {VIDEO_FRAMES_MAX}], got {count}"
+                )));
+            }
+        }
+        if let Some(w) = self.max_inline_width {
+            if !(INLINE_WIDTH_MIN..=INLINE_WIDTH_MAX).contains(&w) {
+                return Err(invalid(format!(
+                    "max_inline_width must be in [{INLINE_WIDTH_MIN}, {INLINE_WIDTH_MAX}], got {w}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective_duration_ms(&self) -> u64 {
+        self.duration_ms.unwrap_or(VIDEO_DURATION_DEFAULT)
+    }
+
+    pub fn effective_settle_ms(&self) -> u64 {
+        self.settle_ms.unwrap_or(SETTLE_MS_DEFAULT)
+    }
+
+    pub fn effective_lock_exposure(&self) -> bool {
+        self.lock_exposure.unwrap_or(true)
+    }
+
+    pub fn effective_include_frames(&self) -> bool {
+        self.include_frames.unwrap_or(true)
+    }
+
+    pub fn effective_frame_count(&self) -> u32 {
+        self.frame_count.unwrap_or(VIDEO_FRAMES_DEFAULT)
+    }
+
+    pub fn effective_max_inline_width(&self) -> u32 {
+        self.max_inline_width.unwrap_or(VIDEO_FRAME_WIDTH_DEFAULT)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VideoFrame {
+    pub index: u32,
+    pub timestamp_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mean_luma: f64,
+    pub sharpness: f64,
+    pub inline_width: u32,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct CaptureVideoOutput {
+    pub camera: String,
+    pub file_path: String,
+    pub bytes: u64,
+    pub duration_ms: u64,
+    pub requested_duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub warm: bool,
+    pub exposure_lock_requested: bool,
+    pub exposure_locked: bool,
+    pub exposure_lock_reason: Option<String>,
+    pub frames: Vec<VideoFrame>,
+    /// Why keyframe extraction failed, when it did; the MP4 is still valid.
+    pub frames_error: Option<String>,
+    pub timestamp: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ExtractFramesArgs {
+    /// Saved MP4 file name from list_captures.
+    pub name: String,
+    /// Explicit timestamps in ms (max 4). Omit for evenly spaced frames.
+    #[serde(default)]
+    pub times_ms: Option<Vec<u64>>,
+    /// Evenly spaced frames when times_ms is omitted (default 3, max 4).
+    #[serde(default)]
+    #[schemars(default = "default_video_frames", range(min = 1, max = 4))]
+    pub count: Option<u32>,
+    /// Inline width (default 640; never upscales).
+    #[serde(default)]
+    #[schemars(default = "default_video_frame_width", range(min = 64, max = 3840))]
+    pub max_inline_width: Option<u32>,
+    /// Include the JPEGs in the response (default true).
+    #[serde(default)]
+    #[schemars(default = "default_true")]
+    pub inline: Option<bool>,
+}
+
+impl ExtractFramesArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        if self.name.is_empty() || self.name.len() > 256 {
+            return Err(invalid("name must be 1..=256 bytes".into()));
+        }
+        if !self.name.ends_with(".mp4") {
+            return Err(invalid("name must be a saved .mp4".into()));
+        }
+        if self.name.contains('/') || self.name.contains('\\') || self.name.contains("..") {
+            return Err(invalid("name must be a file name, not a path".into()));
+        }
+        if let Some(times) = &self.times_ms {
+            if times.is_empty() || times.len() > VIDEO_FRAMES_MAX as usize {
+                return Err(invalid(format!(
+                    "times_ms must contain 1..={VIDEO_FRAMES_MAX} entries"
+                )));
+            }
+        }
+        if let Some(count) = self.count {
+            if !(1..=VIDEO_FRAMES_MAX).contains(&count) {
+                return Err(invalid(format!(
+                    "count must be in [1, {VIDEO_FRAMES_MAX}], got {count}"
+                )));
+            }
+        }
+        if let Some(w) = self.max_inline_width {
+            if !(INLINE_WIDTH_MIN..=INLINE_WIDTH_MAX).contains(&w) {
+                return Err(invalid(format!(
+                    "max_inline_width must be in [{INLINE_WIDTH_MIN}, {INLINE_WIDTH_MAX}], got {w}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective_count(&self) -> u32 {
+        self.count.unwrap_or(VIDEO_FRAMES_DEFAULT)
+    }
+
+    pub fn effective_max_inline_width(&self) -> u32 {
+        self.max_inline_width.unwrap_or(VIDEO_FRAME_WIDTH_DEFAULT)
+    }
+
+    pub fn effective_inline(&self) -> bool {
+        self.inline.unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ExtractedFrameOutput {
+    pub index: u32,
+    pub timestamp_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mean_luma: f64,
+    pub sharpness: f64,
+    pub inline_width: u32,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ExtractFramesOutput {
+    pub name: String,
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub frames: Vec<ExtractedFrameOutput>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VideoInfoArgs {
+    /// Saved MP4 file name from list_captures.
+    pub name: String,
+}
+
+impl VideoInfoArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        if self.name.is_empty() || self.name.len() > 256 {
+            return Err(invalid("name must be 1..=256 bytes".into()));
+        }
+        if !self.name.ends_with(".mp4") {
+            return Err(invalid("name must be a saved .mp4".into()));
+        }
+        if self.name.contains('/') || self.name.contains('\\') || self.name.contains("..") {
+            return Err(invalid("name must be a file name, not a path".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VideoInfoOutput {
+    pub name: String,
+    pub bytes: u64,
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+}
+
+// ---------------------------------------------------------------------------
 // wait_for_change
 // ---------------------------------------------------------------------------
 
@@ -869,8 +1131,8 @@ impl DeleteCaptureArgs {
                 "capture name must be a file name, not a path".into(),
             ));
         }
-        if !self.name.ends_with(".png") {
-            return Err(invalid("capture name must end with .png".into()));
+        if !self.name.ends_with(".png") && !self.name.ends_with(".mp4") {
+            return Err(invalid("capture name must end with .png or .mp4".into()));
         }
         Ok(())
     }

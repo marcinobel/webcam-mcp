@@ -864,6 +864,14 @@ pub struct NokhwaSession {
 
 impl NokhwaSession {
     fn cam(&mut self) -> Result<&mut Camera> {
+        // `record_video` frees the warm handle so the recorder can open the
+        // device; the next capture on the same session reopens it lazily.
+        if self.camera.is_none() {
+            let formats = device_formats(&self.index)?;
+            let mut camera = build_camera(&self.index, &formats, self.applied.as_ref(), None)?;
+            camera.open_stream().map_err(map_err)?;
+            self.camera = Some(camera);
+        }
         self.camera
             .as_mut()
             .ok_or_else(|| Error::DeviceOffline("session closed".into()))
@@ -973,10 +981,8 @@ impl CameraSession for NokhwaSession {
         Ok(active)
     }
 
-    fn controls(&self) -> Result<Vec<ControlDescriptor>> {
-        self.camera
-            .as_ref()
-            .ok_or_else(|| Error::DeviceOffline("session closed".into()))?
+    fn controls(&mut self) -> Result<Vec<ControlDescriptor>> {
+        self.cam()?
             .camera_controls()
             .map(|controls| controls.iter().filter_map(control_descriptor).collect())
             .map_err(map_err)
@@ -1136,6 +1142,47 @@ impl CameraSession for NokhwaSession {
         // The vendored queue is one slot; one raw read empties it without
         // paying for RGB conversion.
         self.cam()?.frame_raw().map(|_| ()).map_err(map_err)
+    }
+
+    fn record_video(
+        &mut self,
+        req: &crate::backend::VideoRequest,
+    ) -> Result<crate::backend::VideoRecording> {
+        #[cfg(target_os = "macos")]
+        {
+            let format = match self.camera.as_ref() {
+                Some(camera) => camera.camera_format(),
+                None => choose_format(&device_formats(&self.index)?, self.applied.as_ref(), None)?,
+            };
+            // The dedicated recorder opens its own AVFoundation session; free
+            // the device first so the camera is not opened twice.
+            self.camera = None;
+            let info = nokhwa::backends::capture::record_video(
+                &self.index,
+                format,
+                &req.path,
+                req.duration,
+                req.settle,
+                req.lock_exposure,
+            )
+            .map_err(map_err)?;
+            Ok(crate::backend::VideoRecording {
+                duration_ms: info.duration_ms,
+                width: info.width,
+                height: info.height,
+                fps: info.fps,
+                warm: false,
+                exposure_locked: info.exposure_locked,
+                exposure_lock_reason: info.exposure_lock_reason,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = req;
+            Err(Error::NotExposedByBackend {
+                feature: "capture_video".into(),
+            })
+        }
     }
 
     fn close(&mut self) -> Result<()> {

@@ -11,6 +11,11 @@ All notable changes to this project are documented here. The format follows
 - `capture_many` for 1–8 cameras in one call, with per-camera results and up
   to four inline images.
 - `capture_sequence` for 2–8 frames from one camera with an optional interval.
+- `capture_video` records native H.264 MP4 clips (500 ms–30 s) without ffmpeg,
+  with optional exposure lock, up to four inline keyframes, and a `file://`
+  `resource_link` for video-capable clients.
+- `extract_video_frames` and `video_info` for saved MP4s; `list_captures` and
+  `delete_capture` now handle both PNGs and MP4s.
 - `wait_for_change` baseline/poll tool returning `changed`, `score`, `samples`,
   and before/after frames.
 - `set_camera_label`, `list_captures`, and `delete_capture`.

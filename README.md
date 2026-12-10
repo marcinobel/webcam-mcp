@@ -149,19 +149,22 @@ npx @modelcontextprotocol/inspector webcam-mcp
 | `capture_photo` | Capture with format/control/region overrides → inline JPEG, optional PNG, `mean_luma`/`sharpness`, and metadata (`save: false` skips the file, `inline: false` skips the image) |
 | `capture_many` | Capture 1–8 cameras in one call; per-camera results, up to four inline images |
 | `capture_sequence` | Capture 2–8 frames from one camera at `interval_ms`; first opens/settles if needed, later frames reuse the warm session |
+| `capture_video` | Record an MP4 clip (`duration_ms` 500–30000) with optional exposure lock; returns metadata, up to four inline keyframes, and a `file://` resource link |
+| `extract_video_frames` | Decode up to four JPEG keyframes from a saved MP4 at explicit `times_ms` or evenly spaced `count` |
+| `video_info` | Read duration, dimensions, and frame rate from a saved MP4 |
 | `wait_for_change` | Baseline + poll until the region's mean luma changes by `threshold` or `timeout_ms` expires; returns before/after frames and a score |
 | `get_camera_settings` | Active format + full control state (opens the session, starting the stream/LED) |
 | `set_camera_settings` | Apply controls — honest rejections from one error vocabulary |
 | `set_camera_label` | Set/clear a semantic label (`door`, `desk`) persisted in the profile |
-| `list_captures` | List saved PNGs newest first (size, mtime) |
-| `delete_capture` | Delete one saved PNG by file name; paths and symlinks are rejected |
+| `list_captures` | List saved PNGs and MP4s newest first (kind, size, mtime) |
+| `delete_capture` | Delete one saved PNG/MP4 by file name; paths and symlinks are rejected |
 | `close_camera` | Close a warm session (idempotent) |
 
 Every tool declares an `outputSchema` and returns `structuredContent` with a mirrored
-text block; `capture_photo`, `capture_many`, `capture_sequence`, and `wait_for_change`
-additionally return inline images. Failures are `isError: true` text blocks carrying
-`{error: {code, message}}` and no `structuredContent`, so an error can never violate
-the tool's success schema.
+text block; `capture_photo`, `capture_many`, `capture_sequence`, `wait_for_change`,
+and `capture_video`/`extract_video_frames` additionally return inline images.
+Failures are `isError: true` text blocks carrying `{error: {code, message}}` and no
+`structuredContent`, so an error can never violate the tool's success schema.
 
 A monitoring call can crop to the area that matters and get a numeric quality signal:
 
@@ -184,6 +187,28 @@ fields across its cameras; it attaches at most four images and marks the rest
 one camera, with an optional `interval_ms`. `wait_for_change` captures a
 baseline and polls the region, returning `changed`, `score`, `samples`, and the
 before/after frames.
+
+### Video clips
+
+`capture_video` records a real MP4 (H.264, no ffmpeg) through
+`AVCaptureMovieFileOutput` on macOS. It settles and optionally locks exposure
+first, then waits for the first written sample so `duration_ms` is the clip
+length rather than the camera's startup latency. The response carries the usual
+metadata plus:
+
+- up to four inline JPEG keyframes (`include_frames`, `frame_count`) with
+  `mean_luma`/`sharpness`, so a model that cannot watch video still gets a look
+  at the clip;
+- a `resource_link` block with a `file://` URI and `video/mp4` MIME type, so a
+  video-capable client can fetch and play the clip;
+- `exposure_lock_reason` when a lock was requested but the camera rejected it
+  (the recording still proceeds, unlocked).
+
+The four-frame cap matches vision models that accept at most four images per
+request. `extract_video_frames` decodes up to four frames at exact
+milliseconds; `video_info` reads duration/dimensions/fps without decoding.
+`list_captures` includes `kind: "video"`, and `delete_capture` removes clips.
+Partially written recordings (`.partial.mp4`) never appear in the history.
 
 ### CLI
 
@@ -234,9 +259,16 @@ The hardware suites share the physical cameras, so run them serially.
   keep the settled bit, so a rejected format does not silently reset a manual exposure lock.
 - **Labels and saved files**: `set_camera_label` stores a semantic label in
   `profiles.json`; `list_cameras` returns it, and an unambiguous label is
-  accepted as a camera reference. Saved PNGs live under
-  `<config>/captures`; `list_captures` never follows symlinks, and `delete_capture`
-  accepts only a plain `.png` file name. There is no automatic retention.
+  accepted as a camera reference. Saved PNGs and MP4s live under
+  `<config>/captures`; `list_captures` never follows symlinks, and
+  `delete_capture` accepts only a plain `.png`/`.mp4` file name. There is no
+  automatic retention.
+- **Video and the warm session**: `capture_video` frees the warm handle so the
+  recorder can own the device; the next still or clip reopens it lazily and
+  reports `warm: false`. Recording waits for the delegate's first written
+  sample, so a 2 s request produces a ~2 s clip instead of losing the camera's
+  ~1 s compression startup. If the requested exposure lock is unsupported, the
+  clip is still recorded and `exposure_lock_reason` says why.
 - **macOS controls are reported by what the device really exposes**: mode controls map
   to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = auto or
   continuous (1/2), `false` = locked or custom (0/3)). Writable on the S600 class:

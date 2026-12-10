@@ -149,13 +149,16 @@ fn mcp_stdio_handshake_lists_tools_and_captures() {
 
     let tools = client.request("tools/list", json!({}));
     let list = tools["tools"].as_array().expect("tools array");
-    assert_eq!(list.len(), 12, "expected twelve tools: {list:?}");
+    assert_eq!(list.len(), 15, "expected fifteen tools: {list:?}");
     for expected in [
         "list_cameras",
         "open_camera",
         "capture_photo",
         "capture_many",
         "capture_sequence",
+        "capture_video",
+        "extract_video_frames",
+        "video_info",
         "wait_for_change",
         "get_camera_settings",
         "set_camera_settings",
@@ -299,6 +302,96 @@ fn warm_switching_three_cameras_and_settings_roundtrip() {
         .clone();
     assert_eq!(focus_after, focus_before, "focus_auto did not round-trip");
     println!("settings round-trip OK: focus_auto {focus_before} -> {target} -> {focus_before}; iso rejected");
+}
+
+/// Record an MP4, read it back, extract frames, list and delete it, then prove
+/// the camera is usable again for a still.
+#[test]
+#[ignore]
+fn video_capture_extract_list_delete_roundtrip() {
+    let mut client = McpClient::spawn("video");
+    client.init();
+
+    let captured = client.call(
+        "capture_video",
+        json!({
+            "camera": S600_A,
+            "duration_ms": 1000,
+            "format": {"width": 640, "height": 480},
+            "settle_ms": 500,
+            "lock_exposure": false,
+            "include_frames": true,
+            "frame_count": 3,
+            "max_inline_width": 320
+        }),
+    );
+    let sc = structured(&captured);
+    assert_eq!(sc["camera"], S600_A);
+    assert_eq!(sc["requested_duration_ms"], 1000);
+    assert!(
+        sc["duration_ms"].as_u64().unwrap() >= 800,
+        "clip shorter than requested: {sc}"
+    );
+    assert_eq!(sc["width"], 640);
+    assert_eq!(sc["height"], 480);
+    assert_eq!(sc["frames"].as_array().unwrap().len(), 3);
+
+    let content = captured["content"].as_array().expect("content array");
+    assert_eq!(
+        content.iter().filter(|b| b["type"] == "image").count(),
+        3,
+        "keyframes must be inline images"
+    );
+    let link = content
+        .iter()
+        .find(|b| b["type"] == "resource_link")
+        .expect("video-capable clients need a resource link");
+    assert!(
+        link["uri"].as_str().unwrap().starts_with("file://"),
+        "resource link must be a file URI: {link}"
+    );
+
+    let name = sc["file_path"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let info = client.call("video_info", json!({"name": name}));
+    let info = structured(&info);
+    assert!(info["duration_ms"].as_u64().unwrap() >= 800, "{info}");
+    assert_eq!(info["width"], 640);
+
+    let frames = client.call(
+        "extract_video_frames",
+        json!({"name": name, "times_ms": [100, 400, 800], "max_inline_width": 320}),
+    );
+    let frames = structured(&frames);
+    assert_eq!(frames["frames"].as_array().unwrap().len(), 3);
+
+    let listed = client.call("list_captures", json!({}));
+    let listed = structured(&listed);
+    let video = listed["captures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("{name} missing from {listed}"));
+    assert_eq!(video["kind"], "video");
+
+    let deleted = client.call("delete_capture", json!({"name": name}));
+    assert_eq!(structured(&deleted)["deleted"], true);
+
+    // Recording frees the warm handle; the next still must reopen cleanly.
+    let photo = client.call(
+        "capture_photo",
+        json!({"camera": S600_A, "save": false, "max_inline_width": 320, "settle_ms": 300, "lock_exposure": false}),
+    );
+    assert_eq!(structured(&photo)["camera"], S600_A);
+    client.call("close_camera", json!({"camera": S600_A}));
+    println!("video roundtrip OK: {name}");
 }
 
 /// A repeated format request must stay warm even though the device promotes

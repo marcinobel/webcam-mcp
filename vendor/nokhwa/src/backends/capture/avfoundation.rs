@@ -17,8 +17,9 @@
 use flume::{Receiver, Sender};
 #[cfg(target_os = "macos")]
 use nokhwa_bindings_macos::{
-    AVCaptureDevice, AVCaptureDeviceInput, AVCaptureSession, AVCaptureVideoCallback,
-    AVCaptureVideoDataOutput,
+    probe_video, AVCaptureDevice, AVCaptureDeviceInput, AVCaptureMovieFileOutput,
+    AVCaptureSession, AVCaptureVideoCallback, AVCaptureVideoDataOutput, MovieRecordingDelegate,
+    VideoInfo,
 };
 use nokhwa_core::{
     buffer::Buffer,
@@ -32,7 +33,12 @@ use nokhwa_core::{
 #[cfg(target_os = "macos")]
 use nokhwa_core::{pixel_format::RgbFormat, types::RequestedFormatType};
 #[cfg(target_os = "macos")]
-use std::{ffi::CString, sync::Arc, time::Duration};
+use std::{
+    ffi::CString,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use std::{borrow::Cow, collections::HashMap};
 
@@ -124,6 +130,145 @@ impl AVFoundationCaptureDevice {
             RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(camera_format)),
         )
     }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)] // objc 0.2's msg_send! probes `cargo-clippy`
+fn lock_device_exposure(device: &AVCaptureDevice) -> Result<(), String> {
+    use objc::runtime::{Object, BOOL, NO};
+    use objc::{msg_send, sel, sel_impl};
+
+    let inner = device.inner();
+    if !device.responds_to(sel!(isExposureModeSupported:)) {
+        return Err("device does not report exposure mode support".to_string());
+    }
+    let supported: BOOL = unsafe { msg_send![inner, isExposureModeSupported: 0i64] };
+    if supported == NO {
+        return Err("locked exposure mode is not supported".to_string());
+    }
+
+    // `setExposureMode:` raises on devices that reject the write; unlock even
+    // while unwinding so the device is never left locked.
+    struct Unlock(*mut Object);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let _: () = msg_send![self.0, unlockForConfiguration];
+            }));
+        }
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let mut error: *mut Object = std::ptr::null_mut();
+        let locked: BOOL = msg_send![inner, lockForConfiguration:&mut error];
+        if locked == NO {
+            return Err("lockForConfiguration failed".to_string());
+        }
+        let _guard = Unlock(inner);
+        let _: () = msg_send![inner, setExposureMode: 0i64];
+        Ok(())
+    }));
+    result.unwrap_or_else(|_| Err("AVFoundation raised while locking exposure".to_string()))
+}
+
+/// Record a short MP4 from a camera by opening a dedicated AVFoundation
+/// session, settling, then adding `AVCaptureMovieFileOutput`. The caller must
+/// reserve the camera; this opens a second session only after the registry's
+/// warm session has been closed.
+#[cfg(target_os = "macos")]
+pub fn record_video(
+    index: &CameraIndex,
+    format: CameraFormat,
+    path: &Path,
+    duration: Duration,
+    settle: Duration,
+    lock_exposure: bool,
+) -> Result<VideoInfo, NokhwaError> {
+    let req = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(format));
+    let mut device = AVFoundationCaptureDevice::new(index, req)?;
+    device.open_stream()?;
+    if !settle.is_zero() {
+        std::thread::sleep(settle);
+    }
+    let lock_result = if lock_exposure {
+        lock_device_exposure(&device.device)
+    } else {
+        Ok(())
+    };
+
+    let session = device
+        .session
+        .as_ref()
+        .ok_or_else(|| NokhwaError::OpenStreamError("no AVFoundation session".to_string()))?;
+    let output = AVCaptureMovieFileOutput::new();
+    session.begin_configuration();
+    let added = session.add_movie_output(&output);
+    session.commit_configuration();
+    added?;
+    // Adding an output to an already-running session does not reliably form
+    // its connection (the first start then finishes with "no data captured").
+    // Restart the session, then re-apply the format that startRunning resets.
+    session.stop();
+    session.start()?;
+    device.device.set_all(format)?;
+    std::thread::sleep(Duration::from_millis(200));
+
+    let (delegate, rx, started) = MovieRecordingDelegate::new();
+    let path_str = path.to_string_lossy();
+    output.start_recording(&path_str, &delegate)?;
+    // `startRecording` returns before the first sample is written; compression
+    // setup takes ~1 s on a UVC camera. `isRecording` flips early, so wait for
+    // the delegate's didStart callback, then record for the requested time.
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while !started.load(std::sync::atomic::Ordering::SeqCst) {
+        match rx.try_recv() {
+            Ok(Err(e)) => return Err(NokhwaError::OpenStreamError(e)),
+            Ok(Ok(())) => {
+                return Err(NokhwaError::OpenStreamError(
+                    "recording finished before it started".to_string(),
+                ))
+            }
+            Err(flume::TryRecvError::Disconnected) => {
+                return Err(NokhwaError::OpenStreamError(
+                    "recording delegate dropped".to_string(),
+                ))
+            }
+            Err(flume::TryRecvError::Empty) => {}
+        }
+        if Instant::now() >= start_deadline {
+            output.stop_recording();
+            return Err(NokhwaError::OpenStreamError(
+                "recording did not start within 5s".to_string(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(duration);
+    output.stop_recording();
+    let finished = rx.recv_timeout(duration + Duration::from_secs(15));
+
+    session.begin_configuration();
+    session.remove_movie_output(&output);
+    session.commit_configuration();
+
+    match finished {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(NokhwaError::OpenStreamError(e)),
+        Err(e) => {
+            return Err(NokhwaError::OpenStreamError(format!(
+                "recording finish timeout: {e}"
+            )))
+        }
+    }
+    let mut info = probe_video(&path_str)?;
+    match lock_result {
+        Ok(()) => info.exposure_locked = lock_exposure,
+        Err(reason) => {
+            info.exposure_locked = false;
+            info.exposure_lock_reason = Some(reason);
+        }
+    }
+    Ok(info)
 }
 
 #[cfg(target_os = "macos")]

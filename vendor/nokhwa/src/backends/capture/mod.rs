@@ -53,6 +53,8 @@ mod avfoundation;
 ))]
 #[cfg_attr(feature = "docs-features", doc(cfg(feature = "input-avfoundation")))]
 pub use avfoundation::AVFoundationCaptureDevice;
+#[cfg(target_os = "macos")]
+pub use avfoundation::record_video;
 // FIXME: Fix Lifetime Issues
 // #[cfg(feature = "input-uvc")]
 // mod uvc_backend;

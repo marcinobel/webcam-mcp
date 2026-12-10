@@ -184,7 +184,7 @@ impl CameraSession for MockSession {
         Ok(self.format.clone())
     }
 
-    fn controls(&self) -> Result<Vec<ControlDescriptor>> {
+    fn controls(&mut self) -> Result<Vec<ControlDescriptor>> {
         if self.fail_controls {
             return Err(Error::Backend("mock controls read failed".into()));
         }
@@ -316,6 +316,26 @@ impl CameraSession for MockSession {
             return Ok(());
         }
         self.grab().map(|_| ())
+    }
+
+    fn record_video(
+        &mut self,
+        req: &crate::backend::VideoRequest,
+    ) -> Result<crate::backend::VideoRecording> {
+        if self.closed {
+            return Err(Error::DeviceOffline("mock session closed".into()));
+        }
+        std::fs::write(&req.path, b"mock mp4\n")
+            .map_err(|e| Error::Backend(format!("mock video write: {e}")))?;
+        Ok(crate::backend::VideoRecording {
+            duration_ms: req.duration.as_millis() as u64,
+            width: self.format.width,
+            height: self.format.height,
+            fps: self.format.fps,
+            warm: false,
+            exposure_locked: req.lock_exposure,
+            exposure_lock_reason: None,
+        })
     }
 
     fn close(&mut self) -> Result<()> {
@@ -533,7 +553,7 @@ mod tests {
             .unwrap();
         drop(first);
 
-        let second = backend.open(&device, None).unwrap();
+        let mut second = backend.open(&device, None).unwrap();
         let brightness = second
             .controls()
             .unwrap()

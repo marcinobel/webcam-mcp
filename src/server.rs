@@ -16,16 +16,18 @@ use crate::pipeline::{self, CaptureRequest, SettleConfig};
 use crate::registry::{CameraStatus, Registry};
 use crate::tools::schema::{
     CameraInfo, CaptureManyArgs, CaptureManyItem, CaptureManyOutput, CapturePhotoArgs,
-    CapturePhotoOutput, CaptureSequenceArgs, CaptureSequenceOutput, CloseCameraArgs,
-    CloseCameraOutput, DeleteCaptureArgs, DeleteCaptureOutput, ErrorInfo, GetCameraSettingsArgs,
+    CapturePhotoOutput, CaptureSequenceArgs, CaptureSequenceOutput, CaptureVideoArgs,
+    CaptureVideoOutput, CloseCameraArgs, CloseCameraOutput, DeleteCaptureArgs, DeleteCaptureOutput,
+    ErrorInfo, ExtractFramesArgs, ExtractFramesOutput, ExtractedFrameOutput, GetCameraSettingsArgs,
     GetCameraSettingsOutput, ListCamerasArgs, ListCamerasOutput, ListCapturesArgs,
     ListCapturesOutput, OpenCameraArgs, OpenCameraOutput, RejectedControl, SequenceFrame,
     SetCameraLabelArgs, SetCameraLabelOutput, SetCameraSettingsArgs, SetCameraSettingsOutput,
-    UnsupportedControl, WaitForChangeArgs, WaitForChangeOutput,
+    UnsupportedControl, VideoFrame, VideoInfoArgs, VideoInfoOutput, WaitForChangeArgs,
+    WaitForChangeOutput,
 };
 use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::{CallToolResult, ContentBlock, Resource};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use std::sync::Arc;
 
@@ -118,6 +120,25 @@ fn ok_json<T: serde::Serialize>(value: T) -> CallToolResult {
     CallToolResult::structured(serde_json::to_value(value).expect("serializable output"))
 }
 
+fn evenly_spaced_times(duration_ms: u64, count: u32) -> Vec<u64> {
+    (1..=count)
+        .map(|i| duration_ms.saturating_mul(u64::from(i)) / (u64::from(count) + 1))
+        .collect()
+}
+
+fn file_uri(path: &std::path::Path) -> String {
+    let mut uri = String::from("file://");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                uri.push(byte as char)
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
 fn tool_error(e: &Error) -> CallToolResult {
     let payload = serde_json::json!({
         "error": { "code": e.code(), "message": e.to_string() }
@@ -129,6 +150,13 @@ struct Captured {
     out: CapturePhotoOutput,
     jpeg: Vec<u8>,
     frame: Frame,
+}
+
+struct VideoProbe {
+    duration_ms: u64,
+    width: u32,
+    height: u32,
+    fps: f64,
 }
 
 impl WebcamServer {
@@ -273,6 +301,100 @@ impl WebcamServer {
             source: self.source.clone(),
         };
         Ok(Captured { out, jpeg, frame })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl WebcamServer {
+    /// Decode the requested timestamps, compute quality metrics, and encode
+    /// inline JPEGs. Runs off the reactor; the frames are already downscaled.
+    async fn extract_frames_from_file(
+        &self,
+        path: std::path::PathBuf,
+        times_ms: Vec<u64>,
+        max_width: u32,
+        inline: bool,
+    ) -> crate::backend::Result<(Vec<ExtractedFrameOutput>, Vec<Vec<u8>>)> {
+        let path_str = path.to_string_lossy().to_string();
+        let decoded = tokio::task::spawn_blocking(move || {
+            nokhwa_bindings_macos::extract_video_frames(&path_str, &times_ms, max_width)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("video decode task: {e}")))?
+        .map_err(|e| Error::Backend(format!("video decode: {e}")))?;
+
+        let mut out = Vec::with_capacity(decoded.len());
+        let mut jpegs = Vec::with_capacity(decoded.len());
+        for (index, f) in decoded.into_iter().enumerate() {
+            let frame = Frame {
+                rgb: f.rgb,
+                width: f.width,
+                height: f.height,
+                captured_at: std::time::Instant::now(),
+                timestamp: None,
+            };
+            let stats = crate::imageio::frame_stats(&frame);
+            let (jpeg, inline_width) = if inline {
+                crate::imageio::encode_jpeg_inline(&frame, max_width)?
+            } else {
+                (Vec::new(), 0)
+            };
+            out.push(ExtractedFrameOutput {
+                index: index as u32,
+                timestamp_ms: f.timestamp_ms,
+                width: f.width,
+                height: f.height,
+                mean_luma: stats.mean_luma,
+                sharpness: stats.sharpness,
+                inline_width,
+            });
+            if inline {
+                jpegs.push(jpeg);
+            }
+        }
+        Ok((out, jpegs))
+    }
+
+    async fn probe_video_file(
+        &self,
+        path: std::path::PathBuf,
+    ) -> crate::backend::Result<VideoProbe> {
+        let path_str = path.to_string_lossy().to_string();
+        let info =
+            tokio::task::spawn_blocking(move || nokhwa_bindings_macos::probe_video(&path_str))
+                .await
+                .map_err(|e| Error::Backend(format!("video probe task: {e}")))?
+                .map_err(|e| Error::Backend(format!("video probe: {e}")))?;
+        Ok(VideoProbe {
+            duration_ms: info.duration_ms,
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+        })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl WebcamServer {
+    async fn extract_frames_from_file(
+        &self,
+        _path: std::path::PathBuf,
+        _times_ms: Vec<u64>,
+        _max_width: u32,
+        _inline: bool,
+    ) -> crate::backend::Result<(Vec<ExtractedFrameOutput>, Vec<Vec<u8>>)> {
+        Err(Error::NotExposedByBackend {
+            feature: "video".into(),
+        })
+    }
+
+    async fn probe_video_file(
+        &self,
+        _path: std::path::PathBuf,
+    ) -> crate::backend::Result<VideoProbe> {
+        Err(Error::NotExposedByBackend {
+            feature: "video".into(),
+        })
     }
 }
 
@@ -610,6 +732,161 @@ impl WebcamServer {
     }
 
     #[tool(
+        name = "capture_video",
+        description = "Record a short MP4 (500..=30000 ms) with optional exposure lock. Returns the file path, a video/mp4 resource link, and up to four inline keyframes with luma/sharpness for models that cannot read video directly.",
+        input_schema = input_schema_arc::<Parameters<CaptureVideoArgs>>(),
+        output_schema = schema_arc::<CaptureVideoOutput>()
+    )]
+    async fn capture_video(
+        &self,
+        Parameters(args): Parameters<CaptureVideoArgs>,
+    ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        if let Err(e) = self.ensure_ready().await {
+            return tool_error(&e);
+        }
+        let summary = match self.registry.resolve(&args.camera).await {
+            Ok(s) => s,
+            Err(e) => return tool_error(&e),
+        };
+        let requested_duration = args.effective_duration_ms();
+        let settle_ms = args.effective_settle_ms();
+        let lock_exposure = args.effective_lock_exposure();
+        let stem = format!(
+            "{}_{}",
+            summary.name,
+            chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ")
+        );
+        let (tmp, final_path) = match self.captures.video_paths(&stem) {
+            Ok(v) => v,
+            Err(e) => return tool_error(&e),
+        };
+        let req = crate::backend::VideoRequest {
+            path: tmp.clone(),
+            duration: std::time::Duration::from_millis(requested_duration),
+            settle: std::time::Duration::from_millis(settle_ms),
+            lock_exposure,
+        };
+        let format = args.format.clone();
+        let result = self
+            .registry
+            .capture_settling_with_format_state(
+                &summary.name,
+                format.clone(),
+                move |session, _warm| {
+                    if let Some(f) = &format {
+                        if !session.format_satisfied(f)? {
+                            session.set_format(f)?;
+                        }
+                    }
+                    let rec = session.record_video(&req)?;
+                    Ok((rec, false))
+                },
+            )
+            .await;
+        let rec = match result {
+            Ok((rec, _)) => rec,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return tool_error(&e);
+            }
+        };
+        let final_path = match self.captures.commit_video(&tmp, &final_path) {
+            Ok(p) => p,
+            Err(e) => return tool_error(&e),
+        };
+        let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        let file_path = final_path.display().to_string();
+
+        let mut frames = Vec::new();
+        let mut jpegs = Vec::new();
+        let mut frames_error = None;
+        if args.effective_include_frames() {
+            let times = evenly_spaced_times(rec.duration_ms, args.effective_frame_count());
+            match self
+                .extract_frames_from_file(
+                    final_path.clone(),
+                    times,
+                    args.effective_max_inline_width(),
+                    true,
+                )
+                .await
+            {
+                Ok((metadata, images)) => {
+                    frames = metadata
+                        .into_iter()
+                        .map(|f| VideoFrame {
+                            index: f.index,
+                            timestamp_ms: f.timestamp_ms,
+                            width: f.width,
+                            height: f.height,
+                            mean_luma: f.mean_luma,
+                            sharpness: f.sharpness,
+                            inline_width: f.inline_width,
+                        })
+                        .collect();
+                    jpegs = images;
+                }
+                Err(e) => frames_error = Some(e.to_string()),
+            }
+        }
+
+        let captured_at = chrono::Utc::now();
+        self.audit.append(&CaptureAudit {
+            timestamp: captured_at.to_rfc3339(),
+            tool: "capture_video",
+            camera: &summary.name,
+            file_path: Some(&file_path),
+            inline_width: frames.first().map(|f| f.inline_width).unwrap_or(0),
+        });
+        let out = CaptureVideoOutput {
+            camera: summary.name,
+            file_path: file_path.clone(),
+            bytes,
+            duration_ms: rec.duration_ms,
+            requested_duration_ms: requested_duration,
+            width: rec.width,
+            height: rec.height,
+            fps: rec.fps,
+            warm: rec.warm,
+            exposure_lock_requested: lock_exposure,
+            exposure_locked: rec.exposure_locked,
+            exposure_lock_reason: if lock_exposure {
+                rec.exposure_lock_reason
+            } else {
+                Some("lock not requested".into())
+            },
+            frames,
+            frames_error,
+            timestamp: captured_at.to_rfc3339(),
+            source: self.source.clone(),
+        };
+        let mut result = ok_json(out);
+        for jpeg in jpegs.into_iter().rev() {
+            result.content.insert(
+                0,
+                ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(&jpeg),
+                    "image/jpeg",
+                ),
+            );
+        }
+        let name = final_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| file_path.clone());
+        result.content.push(ContentBlock::ResourceLink(
+            Resource::new(file_uri(&final_path), name)
+                .with_mime_type("video/mp4")
+                .with_size(bytes)
+                .with_description("MP4 clip recorded by webcam-mcp"),
+        ));
+        result
+    }
+
+    #[tool(
         name = "wait_for_change",
         description = "Capture a baseline, then poll until the region's mean luma changes by threshold (0..1) or timeout_ms expires. Returns changed, score, samples, and before/after metadata + images.",
         input_schema = input_schema_arc::<Parameters<WaitForChangeArgs>>(),
@@ -843,8 +1120,94 @@ impl WebcamServer {
     }
 
     #[tool(
+        name = "extract_video_frames",
+        description = "Decode up to four frames from a saved MP4 at explicit timestamps or evenly spaced positions. Returns inline JPEGs plus luma/sharpness so a non-video model can inspect a clip.",
+        input_schema = input_schema_arc::<Parameters<ExtractFramesArgs>>(),
+        output_schema = schema_arc::<ExtractFramesOutput>()
+    )]
+    async fn extract_video_frames(
+        &self,
+        Parameters(args): Parameters<ExtractFramesArgs>,
+    ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        let path = match self.captures.path_for(&args.name) {
+            Ok(p) => p,
+            Err(e) => return tool_error(&e),
+        };
+        let info = match self.probe_video_file(path.clone()).await {
+            Ok(i) => i,
+            Err(e) => return tool_error(&e),
+        };
+        let times = args
+            .times_ms
+            .clone()
+            .unwrap_or_else(|| evenly_spaced_times(info.duration_ms, args.effective_count()));
+        let (frames, jpegs) = match self
+            .extract_frames_from_file(
+                path,
+                times,
+                args.effective_max_inline_width(),
+                args.effective_inline(),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return tool_error(&e),
+        };
+        let out = ExtractFramesOutput {
+            name: args.name,
+            duration_ms: info.duration_ms,
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+            frames,
+        };
+        let mut result = ok_json(out);
+        for jpeg in jpegs.into_iter().rev() {
+            result.content.insert(
+                0,
+                ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(&jpeg),
+                    "image/jpeg",
+                ),
+            );
+        }
+        result
+    }
+
+    #[tool(
+        name = "video_info",
+        description = "Read duration, dimensions, frame rate, and file size for a saved MP4.",
+        output_schema = schema_arc::<VideoInfoOutput>()
+    )]
+    async fn video_info(&self, Parameters(args): Parameters<VideoInfoArgs>) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        let path = match self.captures.path_for(&args.name) {
+            Ok(p) => p,
+            Err(e) => return tool_error(&e),
+        };
+        let info = match self.probe_video_file(path.clone()).await {
+            Ok(i) => i,
+            Err(e) => return tool_error(&e),
+        };
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        ok_json(VideoInfoOutput {
+            name: args.name,
+            bytes,
+            duration_ms: info.duration_ms,
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+        })
+    }
+
+    #[tool(
         name = "list_captures",
-        description = "List saved PNG captures newest first, with size and modification time. Never lists symlinks or files outside the captures directory.",
+        description = "List saved PNG/MP4 media newest first, with kind, size, and modification time. Never lists symlinks, partial recordings, or files outside the captures directory.",
         output_schema = schema_arc::<ListCapturesOutput>()
     )]
     async fn list_captures(
@@ -866,7 +1229,7 @@ impl WebcamServer {
 
     #[tool(
         name = "delete_capture",
-        description = "Delete one saved PNG by file name (from list_captures). Paths, symlinks, and non-PNG names are rejected.",
+        description = "Delete one saved PNG/MP4 by file name (from list_captures). Paths, symlinks, and other extensions are rejected.",
         output_schema = schema_arc::<DeleteCaptureOutput>()
     )]
     async fn delete_capture(
@@ -914,7 +1277,7 @@ impl WebcamServer {
 
 #[tool_handler(
     name = "webcam-mcp",
-    instructions = "Webcam capture for agents: stable multi-camera identity, semantic labels, warm sessions, honest control reporting, inline images with luma/sharpness metrics. Cold captures settle ~5.5 s; warm captures are fast — pre-warm with open_camera. Use capture_many for batches, capture_sequence for a burst, wait_for_change for motion/lighting, and list_captures for saved files."
+    instructions = "Webcam capture for agents: stable multi-camera identity, semantic labels, warm sessions, honest control reporting, inline images with luma/sharpness metrics. Cold captures settle ~5.5 s; warm captures are fast — pre-warm with open_camera. Use capture_many for batches, capture_sequence for a burst, wait_for_change for motion/lighting, capture_video for an MP4 clip (inline keyframes plus a file:// link for video-capable clients), extract_video_frames/video_info to read a saved clip, and list_captures for saved files."
 )]
 impl ServerHandler for WebcamServer {}
 
@@ -989,13 +1352,16 @@ mod tests {
         let router = WebcamServer::tool_router();
         let tools = router.list_all();
         let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
-        assert_eq!(names.len(), 12, "unexpected tool count: {names:?}");
+        assert_eq!(names.len(), 15, "unexpected tool count: {names:?}");
         for expected in [
             "list_cameras",
             "open_camera",
             "capture_photo",
             "capture_many",
             "capture_sequence",
+            "capture_video",
+            "extract_video_frames",
+            "video_info",
             "wait_for_change",
             "get_camera_settings",
             "set_camera_settings",
@@ -1113,6 +1479,143 @@ mod tests {
         assert!(path.ends_with(".png"));
         assert!(std::path::Path::new(path).exists());
         assert_eq!(structured["saved"], true);
+    }
+
+    #[tokio::test]
+    async fn capture_video_saves_mp4_and_links_it() {
+        let (server, _) = server("video").await;
+        let result = server
+            .capture_video(Parameters(CaptureVideoArgs {
+                camera: "s600".into(),
+                duration_ms: Some(700),
+                format: None,
+                settle_ms: Some(0),
+                lock_exposure: Some(false),
+                include_frames: Some(false),
+                frame_count: None,
+                max_inline_width: None,
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(false));
+        let sc = result
+            .structured_content
+            .clone()
+            .expect("structuredContent");
+        assert_eq!(sc["camera"], "emeet-smartcam-s600");
+        assert_eq!(sc["requested_duration_ms"], 700);
+        assert_eq!(sc["duration_ms"], 700);
+        assert_eq!(sc["width"], 64);
+        assert_eq!(sc["height"], 48);
+        assert_eq!(sc["exposure_locked"], false);
+        assert_eq!(sc["exposure_lock_reason"], "lock not requested");
+        let path = sc["file_path"].as_str().expect("file_path");
+        assert!(path.ends_with(".mp4"));
+        assert!(std::path::Path::new(path).exists());
+        assert!(sc["frames"].as_array().unwrap().is_empty());
+        assert!(
+            matches!(result.content.last(), Some(ContentBlock::ResourceLink(_))),
+            "video-capable clients need a file link: {:?}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn video_tools_reject_bad_input() {
+        let (server, _) = server("video-invalid").await;
+
+        let too_short = server
+            .capture_video(Parameters(CaptureVideoArgs {
+                camera: "s600".into(),
+                duration_ms: Some(100),
+                format: None,
+                settle_ms: None,
+                lock_exposure: None,
+                include_frames: None,
+                frame_count: None,
+                max_inline_width: None,
+            }))
+            .await;
+        assert_eq!(too_short.is_error, Some(true));
+
+        let too_many_frames = server
+            .capture_video(Parameters(CaptureVideoArgs {
+                camera: "s600".into(),
+                duration_ms: None,
+                format: None,
+                settle_ms: None,
+                lock_exposure: None,
+                include_frames: None,
+                frame_count: Some(5),
+                max_inline_width: None,
+            }))
+            .await;
+        assert_eq!(too_many_frames.is_error, Some(true));
+
+        for (name, times) in [
+            ("clip.png", None),
+            ("../clip.mp4", None),
+            ("clip.mp4", Some(vec![0, 100, 200, 300, 400])),
+        ] {
+            let result = server
+                .extract_video_frames(Parameters(ExtractFramesArgs {
+                    name: name.into(),
+                    times_ms: times,
+                    count: None,
+                    max_inline_width: None,
+                    inline: None,
+                }))
+                .await;
+            assert_eq!(result.is_error, Some(true), "{name} should be rejected");
+        }
+
+        let info = server
+            .video_info(Parameters(VideoInfoArgs {
+                name: "../clip.mp4".into(),
+            }))
+            .await;
+        assert_eq!(info.is_error, Some(true));
+    }
+
+    #[tokio::test]
+    async fn delete_capture_removes_a_saved_video() {
+        let (server, _) = server("video-delete").await;
+        let captured = server
+            .capture_video(Parameters(CaptureVideoArgs {
+                camera: "s600".into(),
+                duration_ms: Some(600),
+                format: None,
+                settle_ms: Some(0),
+                lock_exposure: Some(false),
+                include_frames: Some(false),
+                frame_count: None,
+                max_inline_width: None,
+            }))
+            .await;
+        let sc = captured.structured_content.expect("structuredContent");
+        let name = std::path::Path::new(sc["file_path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        let listed = server
+            .list_captures(Parameters(ListCapturesArgs::default()))
+            .await;
+        let sc = listed.structured_content.expect("structuredContent");
+        assert_eq!(sc["total"], 1, "{sc}");
+        assert_eq!(sc["captures"][0]["kind"], "video");
+
+        let deleted = server
+            .delete_capture(Parameters(DeleteCaptureArgs { name }))
+            .await;
+        assert_eq!(deleted.is_error, Some(false));
+        let after = server
+            .list_captures(Parameters(ListCapturesArgs::default()))
+            .await;
+        assert_eq!(
+            after.structured_content.expect("structuredContent")["total"],
+            0
+        );
     }
 
     #[tokio::test]

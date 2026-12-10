@@ -1,0 +1,21 @@
+# Keeps SHA-pinned GitHub Actions and Cargo dependencies current.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+    # The vendored nokhwa crates are path dependencies; bumping them is a
+    # manual rebase of the patches in vendor/, not a Dependabot update.
+    ignore:
+      - dependency-name: nokhwa
+      - dependency-name: nokhwa-bindings-macos

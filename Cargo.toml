@@ -2,8 +2,14 @@
 name = "webcam-mcp"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
-description = "MCP server for USB and built-in webcams (macOS/Linux/Windows) with stable identity, warm sessions, and settle pipeline"
+rust-version = "1.89"
+description = "MCP server for macOS webcams: stable multi-camera identity, warm sessions, and a settle pipeline"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/marcinobel/webcam-mcp"
+homepage = "https://github.com/marcinobel/webcam-mcp#readme"
+readme = "README.md"
+keywords = ["mcp", "webcam", "camera", "avfoundation", "macos"]
+categories = ["command-line-utilities", "multimedia::video"]
 
 [dependencies]
 # Transports are explicit features in rmcp 3.x — `server`/default do NOT pull

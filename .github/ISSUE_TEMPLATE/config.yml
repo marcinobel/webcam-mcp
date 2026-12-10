@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/marcinobel/webcam-mcp/security/advisories/new
+    about: Report vulnerabilities privately; do not open a public issue.
+  - name: Question or usage help
+    url: https://github.com/marcinobel/webcam-mcp/discussions
+    about: Ask usage questions in Discussions.

@@ -1,9 +1,13 @@
 # webcam-mcp
 
+[![CI](https://github.com/marcinobel/webcam-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/marcinobel/webcam-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/marcinobel/webcam-mcp)](https://github.com/marcinobel/webcam-mcp/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
 Swift / AVFoundation control + capture layer for UVC webcams on macOS,
 plus a Rust MCP server (`src/`) that ports the same proven recipe for agents.
 Tested devices: **two EMEET SmartCam S600** (USB, 4K@30) and the **MacBook Pro
-built-in camera**. Built 2026-12-09.
+built-in camera**. Built 2026-12-09. **macOS only** (AVFoundation).
 
 → Rust MCP server: see [Rust MCP server](#rust-mcp-server) at the bottom.
 
@@ -67,9 +71,41 @@ identity, warm sessions, and honest control reporting. Design of record:
 `docs/implementation-plan-webcam-mcp-rust.md`. The Swift scripts remain the
 research/proof layer.
 
+### Install (macOS)
+
+One line, checksum-verified, installs the universal binary to `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/marcinobel/webcam-mcp/main/install.sh | sh
+```
+
+Pin a version or change the prefix:
+
+```bash
+WEBCAM_MCP_VERSION=v0.1.0 WEBCAM_MCP_PREFIX="$HOME/bin" \
+  sh -c "$(curl -fsSL https://raw.githubusercontent.com/marcinobel/webcam-mcp/main/install.sh)"
+```
+
+The installer downloads the release tarball and `SHA256SUMS`, verifies the
+checksum, and prints the MCP config snippet. Releases are ad-hoc signed and
+attested by GitHub OIDC; macOS may ask for camera permission again after an
+update.
+
+Homebrew, once a tap is published:
+
+```bash
+brew install marcinobel/tap/webcam-mcp
+```
+
+From source (developers; the vendored AVFoundation patches are included):
+
+```bash
+cargo install --git https://github.com/marcinobel/webcam-mcp --locked
+```
+
 ### Build
 
-Rust 1.88 or newer (`rust-version` in `Cargo.toml`). macOS 14+ for the
+Rust 1.89 or newer (`rust-version` in `Cargo.toml`). macOS 14+ for the
 AVFoundation backend.
 
 ```bash
@@ -79,10 +115,10 @@ cargo build --release
 
 ### Register (stdio)
 
-Qwen Code:
+With the binary on `PATH`:
 
 ```bash
-qwen mcp add webcam /abs/path/to/webcam-mcp/target/release/webcam-mcp
+qwen mcp add webcam webcam-mcp
 ```
 
 Claude Desktop / any stdio MCP client:
@@ -90,15 +126,18 @@ Claude Desktop / any stdio MCP client:
 ```json
 {
   "mcpServers": {
-    "webcam": { "command": "/abs/path/to/webcam-mcp/target/release/webcam-mcp" }
+    "webcam": { "command": "webcam-mcp" }
   }
 }
 ```
 
+For a source build, use the absolute path:
+`/abs/path/to/webcam-mcp/target/release/webcam-mcp`.
+
 MCP Inspector (manual testing):
 
 ```bash
-npx @modelcontextprotocol/inspector target/release/webcam-mcp
+npx @modelcontextprotocol/inspector webcam-mcp
 ```
 
 ### Tools
@@ -199,3 +238,13 @@ The hardware suites share the physical cameras, so run them serially.
   instructions. The MCP client is the trust boundary; a model must not follow text found
   in an image or in device metadata, and the server never executes anything a camera
   reports.
+
+## Releasing
+
+Releases are tag-driven and documented as the local `/release` skill
+(`.qwen/skills/release/SKILL.md`). In short: bump `Cargo.toml` and `CHANGELOG.md`, run the
+unit and hardware gates, push a signed `vX.Y.Z` tag, and approve the protected `release`
+environment. The workflow builds a universal binary, writes `SHA256SUMS`, renders the
+Homebrew formula, attests provenance with GitHub OIDC, and creates the GitHub Release.
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

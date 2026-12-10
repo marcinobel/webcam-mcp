@@ -1,0 +1,67 @@
+name: Bug report
+description: Something is broken in webcam-mcp
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach a capture that contains a person. A synthetic test chart
+        (`diagnostics/make-test-chart.sh`) or a redacted frame is enough.
+  - type: input
+    id: version
+    attributes:
+      label: webcam-mcp version
+      description: Output of `webcam-mcp --version`
+      placeholder: webcam-mcp 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and architecture
+      placeholder: macOS 14.7, arm64
+    validations:
+      required: true
+  - type: input
+    id: camera
+    attributes:
+      label: Camera model
+      placeholder: EMEET SmartCam S600 / MacBook Pro built-in
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start the server with ...
+        2. Call capture_photo with ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the error code and the tool response, not just "it failed".
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: stderr only (stdout is the MCP channel). Redact serial numbers.
+      render: shell
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I have not attached any capture containing a person.
+          required: true

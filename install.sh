@@ -7,6 +7,7 @@
 #   WEBCAM_MCP_REPO     GitHub owner/repo (default: marcinobel/webcam-mcp)
 #   WEBCAM_MCP_VERSION  tag to install, e.g. v0.1.0 (default: latest)
 #   WEBCAM_MCP_PREFIX   install directory (default: $HOME/.local/bin)
+#   WEBCAM_MCP_BASE_URL override the download base (local testing)
 set -eu
 
 REPO="${WEBCAM_MCP_REPO:-marcinobel/webcam-mcp}"
@@ -39,7 +40,7 @@ case "$VERSION" in
 esac
 
 TARBALL="webcam-mcp-${VERSION}-macos-universal.tar.gz"
-BASE="https://github.com/$REPO/releases/download/$VERSION"
+BASE="${WEBCAM_MCP_BASE_URL:-https://github.com/$REPO/releases/download/$VERSION}"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 

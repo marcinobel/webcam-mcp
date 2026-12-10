@@ -104,6 +104,8 @@ type CaptureTaskResult<T> = (
     Result<(T, bool)>,
     Option<Box<dyn CameraSession + Send>>,
     Vec<ControlRejection>,
+    // Settled bit to store when the task failed but kept the session.
+    bool,
 );
 
 /// Shared reservation for one camera name. The blocking task and the async
@@ -145,6 +147,15 @@ fn keep_session_on_error(e: &Error) -> bool {
     !matches!(
         e,
         Error::DeviceOffline(_) | Error::TccDenied | Error::DeviceBusy(_)
+    )
+}
+
+/// Validation errors are raised before the stream is touched, so a warm
+/// session is still warm afterwards. Grab and backend failures are not.
+fn error_preserves_settled(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::NotSupportedByCamera { .. } | Error::InvalidParam(_) | Error::OutOfRange { .. }
     )
 }
 
@@ -348,6 +359,7 @@ impl Registry {
                             unique_string: d.unique_string.clone(),
                             last_index: Some(d.index),
                             human_name: d.human_name.clone(),
+                            label: None,
                             format: None,
                             controls: Default::default(),
                         });
@@ -437,13 +449,14 @@ impl Registry {
     }
 
     /// Resolution order (plan §5): registry name → unique string →
-    /// unambiguous human-name substring → index (unstable).
+    /// unambiguous human-name substring → index (unstable) → exact semantic
+    /// label (after the machine/name paths fail).
     ///
     /// An offline camera, a global TCC denial, or an unknown name triggers at
     /// most one throttled recovery refresh before the result is final (plan
     /// §2.2: replug/permission grant recovers without a restart).
     pub async fn resolve(&self, reference: &str) -> Result<CameraSummary> {
-        match self.resolve_once(reference) {
+        let result = match self.resolve_once(reference) {
             Ok(s) => {
                 if s.status != CameraStatus::Offline {
                     return Ok(s);
@@ -462,6 +475,46 @@ impl Registry {
                 }
             }
             Err(e) => Err(e),
+        };
+        if matches!(result, Err(Error::NotFound(_))) {
+            if let Some(summary) = self.resolve_label(reference).await? {
+                return Ok(summary);
+            }
+        }
+        result
+    }
+
+    /// Resolve an exact, case-insensitive semantic label. Labels are tried
+    /// after machine/name/index resolution and must be unambiguous.
+    async fn resolve_label(&self, reference: &str) -> Result<Option<CameraSummary>> {
+        let reference = reference.trim();
+        let profiles = self.profiles.lock().await;
+        let hits: Vec<String> = profiles
+            .cameras
+            .iter()
+            .filter(|p| {
+                p.label
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(reference))
+            })
+            .map(|p| p.name.clone())
+            .collect();
+        drop(profiles);
+        match hits.len() {
+            0 => Ok(None),
+            1 => {
+                let state = self.state();
+                let entry = state
+                    .cameras
+                    .iter()
+                    .find(|c| c.name == hits[0])
+                    .ok_or_else(|| Error::NotFound(reference.to_string()))?;
+                Ok(Some(Self::summary(&state, entry)))
+            }
+            _ => Err(Error::InvalidParam(format!(
+                "camera label '{reference}' is ambiguous; candidates: {}",
+                hits.join(", ")
+            ))),
         }
     }
 
@@ -615,7 +668,7 @@ impl Registry {
                         open_errors = errors;
                         s
                     }
-                    Err(e) => return (Err(e), None, Vec::new()),
+                    Err(e) => return (Err(e), None, Vec::new(), false),
                 },
             };
             match f(session.as_mut(), warm) {
@@ -623,40 +676,49 @@ impl Registry {
                     if warm_cap == 0 {
                         restore_continuous_modes(session.as_mut(), &pinned_for_close);
                         let _ = session.close();
-                        (Ok((value, settled_after)), None, open_errors)
+                        (Ok((value, settled_after)), None, open_errors, settled_after)
                     } else {
-                        (Ok((value, settled_after)), Some(session), open_errors)
+                        (
+                            Ok((value, settled_after)),
+                            Some(session),
+                            open_errors,
+                            settled_after,
+                        )
                     }
                 }
                 Err(e) if keep_session_on_error(&e) => {
-                    // Transient failure: keep the warm handle, discard queued
-                    // frames, and let the next capture re-settle it.
+                    // Transient failure: keep the handle and discard queued
+                    // frames. A pre-mutation validation error leaves the
+                    // settled state intact; a grab/backend failure does not.
                     let _ = session.flush();
+                    let settled_after = warm && error_preserves_settled(&e);
                     if warm_cap == 0 {
                         restore_continuous_modes(session.as_mut(), &pinned_for_close);
                         let _ = session.close();
-                        (Err(e), None, open_errors)
+                        (Err(e), None, open_errors, false)
                     } else {
-                        (Err(e), Some(session), open_errors)
+                        (Err(e), Some(session), open_errors, settled_after)
                     }
                 }
                 Err(e) => {
                     restore_continuous_modes(session.as_mut(), &pinned_for_close);
                     let _ = session.close();
-                    (Err(e), None, open_errors)
+                    (Err(e), None, open_errors, false)
                 }
             }
         })
         .await;
 
-        let (value_result, session, open_errors): CaptureTaskResult<T> = match joined {
-            Ok(outcome) => outcome,
-            Err(e) => (
-                Err(Error::Backend(format!("capture task panicked: {e}"))),
-                None,
-                Vec::new(),
-            ),
-        };
+        let (value_result, session, open_errors, settled_on_error): CaptureTaskResult<T> =
+            match joined {
+                Ok(outcome) => outcome,
+                Err(e) => (
+                    Err(Error::Backend(format!("capture task panicked: {e}"))),
+                    None,
+                    Vec::new(),
+                    false,
+                ),
+            };
 
         let mut evicted: Option<(String, Box<dyn CameraSession + Send>, Reservation)> = None;
         let out = {
@@ -668,7 +730,7 @@ impl Registry {
                 .as_ref()
                 .ok()
                 .map(|(_, settled)| *settled)
-                .unwrap_or(false);
+                .unwrap_or(settled_on_error);
             if let Some(s) = session {
                 state.sessions.insert(
                     entry.name.clone(),
@@ -831,6 +893,56 @@ impl Registry {
             Err(e) => tracing::warn!(error = %e, "profile save task failed"),
             Ok(Ok(())) => {}
         }
+    }
+
+    /// Semantic label for a camera, when one is stored.
+    pub async fn profile_label(&self, name: &str) -> Option<String> {
+        let profiles = self.profiles.lock().await;
+        profiles.get(name).and_then(|p| p.label.clone())
+    }
+
+    /// All stored labels, keyed by registry name.
+    pub async fn profile_labels(&self) -> BTreeMap<String, String> {
+        let profiles = self.profiles.lock().await;
+        profiles
+            .cameras
+            .iter()
+            .filter_map(|p| p.label.as_ref().map(|l| (p.name.clone(), l.clone())))
+            .collect()
+    }
+
+    /// Set or clear a camera's semantic label. Creates the profile if this is
+    /// the first write for that camera, then persists atomically.
+    pub async fn set_label(
+        &self,
+        reference: &str,
+        label: Option<String>,
+    ) -> Result<Option<String>> {
+        let summary = self.resolve(reference).await?;
+        let label = label.and_then(|l| {
+            let trimmed = l.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        let snapshot = {
+            let mut profiles = self.profiles.lock().await;
+            if let Some(p) = profiles.get_mut(&summary.name) {
+                p.label = label.clone();
+            } else {
+                profiles.cameras.push(Profile {
+                    name: summary.name.clone(),
+                    backend: summary.backend,
+                    unique_string: summary.unique_string,
+                    last_index: Some(summary.index),
+                    human_name: summary.human_name,
+                    label: label.clone(),
+                    format: None,
+                    controls: Default::default(),
+                });
+            }
+            (*profiles).clone()
+        };
+        self.save_profiles(snapshot).await;
+        Ok(label)
     }
 
     /// Persisted control values for a camera (empty when none are stored).
@@ -1093,6 +1205,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn labels_resolve_cameras() {
+        let (reg, _) = registry("label-resolve").await;
+        reg.set_label("s600", Some("door".into())).await.unwrap();
+        assert_eq!(
+            reg.resolve("door").await.unwrap().name,
+            "emeet-smartcam-s600"
+        );
+        assert_eq!(
+            reg.resolve("DOOR").await.unwrap().name,
+            "emeet-smartcam-s600"
+        );
+
+        reg.set_label("macbook-pro-camera", Some("door".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reg.resolve("door").await,
+            Err(Error::InvalidParam(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn warm_reuse_opens_once() {
         let (reg, backend) = registry("warm").await;
         // The first call settles the session; the second must reuse it.
@@ -1107,6 +1241,42 @@ mod tests {
         assert!(!warm1);
         assert!(warm2);
         assert_eq!(*backend.open_count.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn pre_mutation_error_keeps_the_session_settled() {
+        let (reg, backend) = registry("error-warm").await;
+        reg.capture_settling("s600", |s, _| s.active_format())
+            .await
+            .unwrap();
+        let err = reg
+            .capture_settling("s600", |_, _| -> Result<()> {
+                Err(Error::NotSupportedByCamera {
+                    control: "format".into(),
+                    reason: "bad request".into(),
+                })
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NotSupportedByCamera { .. }));
+        let (_, warm) = reg.capture("s600", |s, _| s.active_format()).await.unwrap();
+        assert!(warm, "a validation error must not cool a warm session");
+        assert_eq!(*backend.open_count.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn grab_error_cools_the_session() {
+        let (reg, _) = registry("error-cold").await;
+        reg.capture_settling("s600", |s, _| s.active_format())
+            .await
+            .unwrap();
+        let err = reg
+            .capture_settling("s600", |_, _| -> Result<()> { Err(Error::GrabTimeout) })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::GrabTimeout));
+        let (_, warm) = reg.capture("s600", |s, _| s.active_format()).await.unwrap();
+        assert!(!warm, "a grab failure must force a re-settle");
     }
 
     #[tokio::test]

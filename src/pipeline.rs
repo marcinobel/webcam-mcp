@@ -135,6 +135,7 @@ pub struct CaptureOutcome {
     pub frame: Frame,
     pub actual_format: ActiveFormat,
     pub settle_ms_used: u64,
+    pub exposure_lock_requested: bool,
     pub exposure_locked: bool,
     pub exposure_lock_reason: Option<String>,
     pub controls_applied: Vec<String>,
@@ -361,6 +362,9 @@ pub fn run_capture(
             }
         } else {
             exposure_locked = exposure_locked_now(session)?.unwrap_or(false);
+            if exposure_locked {
+                exposure_lock_reason = Some("already locked; lock not requested".into());
+            }
         }
         let deadline = Instant::now() + cfg.grab_budget;
         // The one-slot queue holds at most one stale frame; flush pops it, and
@@ -409,6 +413,7 @@ pub fn run_capture(
         frame,
         actual_format,
         settle_ms_used,
+        exposure_lock_requested: req.lock_exposure,
         exposure_locked,
         exposure_lock_reason,
         controls_applied,

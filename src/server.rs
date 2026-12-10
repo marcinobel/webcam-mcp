@@ -10,15 +10,18 @@
 //! - stdout is the MCP stdio channel: `tracing` goes to stderr only.
 
 use crate::audit::{AuditLog, CaptureAudit};
-use crate::backend::Error;
+use crate::backend::{Error, Frame};
 use crate::imageio::CaptureDir;
 use crate::pipeline::{self, CaptureRequest, SettleConfig};
 use crate::registry::{CameraStatus, Registry};
 use crate::tools::schema::{
-    CameraInfo, CapturePhotoArgs, CapturePhotoOutput, CloseCameraArgs, CloseCameraOutput,
-    GetCameraSettingsArgs, GetCameraSettingsOutput, ListCamerasArgs, ListCamerasOutput,
-    OpenCameraArgs, OpenCameraOutput, RejectedControl, SetCameraSettingsArgs,
-    SetCameraSettingsOutput, UnsupportedControl,
+    CameraInfo, CaptureManyArgs, CaptureManyItem, CaptureManyOutput, CapturePhotoArgs,
+    CapturePhotoOutput, CaptureSequenceArgs, CaptureSequenceOutput, CloseCameraArgs,
+    CloseCameraOutput, DeleteCaptureArgs, DeleteCaptureOutput, ErrorInfo, GetCameraSettingsArgs,
+    GetCameraSettingsOutput, ListCamerasArgs, ListCamerasOutput, ListCapturesArgs,
+    ListCapturesOutput, OpenCameraArgs, OpenCameraOutput, RejectedControl, SequenceFrame,
+    SetCameraLabelArgs, SetCameraLabelOutput, SetCameraSettingsArgs, SetCameraSettingsOutput,
+    UnsupportedControl, WaitForChangeArgs, WaitForChangeOutput,
 };
 use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
@@ -122,11 +125,162 @@ fn tool_error(e: &Error) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(payload.to_string())])
 }
 
+struct Captured {
+    out: CapturePhotoOutput,
+    jpeg: Vec<u8>,
+    frame: Frame,
+}
+
+impl WebcamServer {
+    /// Shared capture path for `capture_photo`, `capture_many`, and
+    /// `wait_for_change`: resolve, run the settling pipeline, crop, measure,
+    /// encode, save, audit. The caller turns `Captured` into an MCP result.
+    async fn capture_internal(
+        &self,
+        args: &CapturePhotoArgs,
+        tool: &'static str,
+    ) -> crate::backend::Result<Captured> {
+        self.capture_internal_suffixed(args, tool, None).await
+    }
+
+    async fn capture_internal_suffixed(
+        &self,
+        args: &CapturePhotoArgs,
+        tool: &'static str,
+        suffix: Option<&str>,
+    ) -> crate::backend::Result<Captured> {
+        let summary = self.registry.resolve(&args.camera).await?;
+        let settle = SettleConfig {
+            settle_ms: args.effective_settle_ms(),
+            ..self.settle.clone()
+        };
+        let req = CaptureRequest {
+            format: args.format.clone(),
+            controls: args
+                .controls
+                .as_ref()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
+            lock_exposure: args.effective_lock_exposure(),
+            pinned_modes: self.registry.auto_modes_pinned(&summary.name).await,
+        };
+        let max_inline = args.effective_max_inline_width();
+        let save = args.effective_save();
+        let inline = args.effective_inline();
+        let persist = args.persist_controls;
+        let requested_controls = req.controls.clone();
+
+        let (outcome, _) = self
+            .registry
+            .capture_settling_with_format(
+                &summary.name,
+                args.format.clone(),
+                move |session, warm| pipeline::run_capture(session, warm, &req, &settle),
+            )
+            .await?;
+
+        if persist {
+            let values: Vec<(String, crate::backend::ControlValue)> = outcome
+                .controls_applied
+                .iter()
+                .filter_map(|id| {
+                    requested_controls
+                        .iter()
+                        .find(|(k, _)| k == id)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                })
+                .collect();
+            self.registry.persist_controls(&summary.name, &values).await;
+        }
+
+        // Stamp before encoding; encoding can take hundreds of ms at 4K.
+        let captured_at = chrono::Utc::now();
+        let frame_age_ms = outcome.frame.timestamp.map(|ts| {
+            std::time::Instant::now()
+                .saturating_duration_since(ts)
+                .as_millis() as u64
+        });
+        let frame = outcome.frame;
+        let captures = self.captures.clone();
+        let name = summary.name.clone();
+        let suffix = suffix.map(str::to_string);
+        let region = args.region;
+        let encoded = tokio::task::spawn_blocking(move || {
+            let frame = crate::imageio::crop_frame(&frame, region)?;
+            let stats = crate::imageio::frame_stats(&frame);
+            let (jpeg, inline_width) = if inline {
+                crate::imageio::encode_jpeg_inline(&frame, max_inline)?
+            } else {
+                (Vec::new(), 0)
+            };
+            let file_path = if save {
+                let stem = format!(
+                    "{}_{}{}",
+                    name,
+                    chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"),
+                    suffix.as_deref().unwrap_or("")
+                );
+                Some(captures.write_png(&frame, &stem)?.display().to_string())
+            } else {
+                None
+            };
+            Ok::<_, Error>((jpeg, inline_width, file_path, frame, stats))
+        })
+        .await;
+        let (jpeg, inline_width, file_path, frame, stats) = match encoded {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(Error::Backend(format!("encode task panicked: {e}"))),
+        };
+
+        let apply_errors = self.registry.take_apply_errors(&summary.name);
+        self.audit.append(&CaptureAudit {
+            timestamp: captured_at.to_rfc3339(),
+            tool,
+            camera: &summary.name,
+            file_path: file_path.as_deref(),
+            inline_width,
+        });
+        let out = CapturePhotoOutput {
+            camera: summary.name,
+            file_path,
+            saved: save,
+            actual_width: outcome.actual_format.width,
+            actual_height: outcome.actual_format.height,
+            output_width: frame.width,
+            output_height: frame.height,
+            region,
+            fourcc: outcome.actual_format.fourcc.clone(),
+            fps: outcome.actual_format.fps,
+            fps_estimated: outcome.actual_format.fps_estimated,
+            settle_ms_used: outcome.settle_ms_used,
+            frame_age_ms,
+            mean_luma: stats.mean_luma,
+            sharpness: stats.sharpness,
+            warm: outcome.warm,
+            exposure_lock_requested: outcome.exposure_lock_requested,
+            exposure_locked: outcome.exposure_locked,
+            exposure_lock_reason: outcome.exposure_lock_reason,
+            controls_applied: outcome.controls_applied,
+            controls_rejected: outcome
+                .controls_rejected
+                .into_iter()
+                .map(|(id, code)| RejectedControl { id, code })
+                .collect(),
+            apply_errors,
+            inline_width,
+            timestamp: captured_at.to_rfc3339(),
+            source: self.source.clone(),
+        };
+        Ok(Captured { out, jpeg, frame })
+    }
+}
+
 #[tool_router]
 impl WebcamServer {
     #[tool(
         name = "list_cameras",
-        description = "List cameras known to the server: registry name, identity, status, top formats (pixel-count desc, cap 8), and exposed control ids.",
+        description = "List cameras known to the server: registry name, identity, status, semantic label, top formats (cap 8; formats_truncated tells when more exist), and exposed/writable control ids.",
         output_schema = schema_arc::<ListCamerasOutput>()
     )]
     async fn list_cameras(&self, Parameters(_args): Parameters<ListCamerasArgs>) -> CallToolResult {
@@ -139,25 +293,54 @@ impl WebcamServer {
             return tool_error(&Error::TccDenied);
         }
         let summaries = self.registry.list().await;
+        let labels = self.registry.profile_labels().await;
         let mut cameras = Vec::with_capacity(summaries.len());
         for s in summaries {
-            let (formats_top, controls_supported, capabilities_error) = if s.status
-                == CameraStatus::Offline
-            {
-                (Vec::new(), Vec::new(), None)
+            let (
+                formats_top,
+                formats_total,
+                formats_truncated,
+                controls_supported,
+                controls_writable,
+                capabilities_error,
+            ) = if s.status == CameraStatus::Offline {
+                (Vec::new(), 0, false, Vec::new(), Vec::new(), None)
             } else {
                 match self.registry.capabilities(&s.name).await {
                     Ok(caps) => {
+                        let formats_total = caps.formats.len();
                         let mut formats = caps.formats.clone();
                         formats
                             .sort_by_key(|f| std::cmp::Reverse(f.width as u64 * f.height as u64));
                         formats.truncate(8);
-                        let controls = caps.controls.iter().map(|c| c.id.clone()).collect();
-                        (formats, controls, None)
+                        let formats_truncated = formats_total > formats.len();
+                        let controls_supported =
+                            caps.controls.iter().map(|c| c.id.clone()).collect();
+                        let controls_writable = caps
+                            .controls
+                            .iter()
+                            .filter(|c| c.manual_supported || c.auto_supported)
+                            .map(|c| c.id.clone())
+                            .collect();
+                        (
+                            formats,
+                            formats_total,
+                            formats_truncated,
+                            controls_supported,
+                            controls_writable,
+                            None,
+                        )
                     }
                     Err(e) => {
                         tracing::warn!(camera = %s.name, error = %e, "capabilities probe failed");
-                        (Vec::new(), Vec::new(), Some(e.to_string()))
+                        (
+                            Vec::new(),
+                            0,
+                            false,
+                            Vec::new(),
+                            Vec::new(),
+                            Some(e.to_string()),
+                        )
                     }
                 }
             };
@@ -167,14 +350,18 @@ impl WebcamServer {
                 None
             };
             cameras.push(CameraInfo {
-                name: s.name,
+                name: s.name.clone(),
                 human_name: s.human_name,
                 backend: s.backend,
                 unique_string: s.unique_string,
                 index: s.index,
                 status: s.status,
+                label: labels.get(&s.name).cloned(),
                 formats_top,
+                formats_total,
+                formats_truncated,
                 controls_supported,
+                controls_writable,
                 capabilities_error,
                 notes,
             });
@@ -242,7 +429,7 @@ impl WebcamServer {
 
     #[tool(
         name = "capture_photo",
-        description = "Capture one still: optional format/control overrides, settle + exposure lock, inline JPEG plus full-resolution PNG and quality metadata.",
+        description = "Capture one still: optional format/control/region overrides, settle + exposure lock, inline JPEG, optional full-resolution PNG, and mean_luma/sharpness metrics.",
         input_schema = input_schema_arc::<Parameters<CapturePhotoArgs>>(),
         output_schema = schema_arc::<CapturePhotoOutput>()
     )]
@@ -256,134 +443,261 @@ impl WebcamServer {
         if let Err(e) = self.ensure_ready().await {
             return tool_error(&e);
         }
-        let summary = match self.registry.resolve(&args.camera).await {
-            Ok(s) => s,
-            Err(e) => return tool_error(&e),
-        };
-        let settle = SettleConfig {
-            settle_ms: args.effective_settle_ms(),
-            ..self.settle.clone()
-        };
-        let req = CaptureRequest {
-            format: args.format.clone(),
-            controls: args
-                .controls
-                .as_ref()
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                .unwrap_or_default(),
-            lock_exposure: args.effective_lock_exposure(),
-            pinned_modes: self.registry.auto_modes_pinned(&summary.name).await,
-        };
-        let max_inline = args.effective_max_inline_width();
-        let save = args.effective_save();
-        let inline = args.effective_inline();
-        let persist = args.persist_controls;
-        let requested_controls = req.controls.clone();
-
-        let outcome = match self
-            .registry
-            .capture_settling_with_format(
-                &summary.name,
-                args.format.clone(),
-                move |session, warm| pipeline::run_capture(session, warm, &req, &settle),
-            )
-            .await
-        {
-            Ok((o, _)) => o,
-            Err(e) => return tool_error(&e),
-        };
-
-        if persist {
-            let values: Vec<(String, crate::backend::ControlValue)> = outcome
-                .controls_applied
-                .iter()
-                .filter_map(|id| {
-                    requested_controls
-                        .iter()
-                        .find(|(k, _)| k == id)
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                })
-                .collect();
-            self.registry.persist_controls(&summary.name, &values).await;
+        match self.capture_internal(&args, "capture_photo").await {
+            Ok(captured) => {
+                let mut result = ok_json(captured.out);
+                // Image first so the model sees it before the metadata block.
+                if args.effective_inline() {
+                    result.content.insert(
+                        0,
+                        ContentBlock::image(
+                            base64::engine::general_purpose::STANDARD.encode(&captured.jpeg),
+                            "image/jpeg",
+                        ),
+                    );
+                }
+                result
+            }
+            Err(e) => tool_error(&e),
         }
+    }
 
-        // Stamp the capture time before encoding (which can take hundreds of ms).
-        let captured_at = chrono::Utc::now();
-        let frame_age_ms = outcome.frame.timestamp.map(|ts| {
-            std::time::Instant::now()
-                .saturating_duration_since(ts)
-                .as_millis() as u64
-        });
-        // Encode outside the registry lock and off the reactor: a 4K JPEG/PNG
-        // encode blocks for hundreds of milliseconds (plan §5).
-        let frame = outcome.frame;
-        let captures = self.captures.clone();
-        let name = summary.name.clone();
-        let encoded = tokio::task::spawn_blocking(move || {
-            let (jpeg, inline_width) = if inline {
-                crate::imageio::encode_jpeg_inline(&frame, max_inline)?
-            } else {
-                (Vec::new(), 0)
+    #[tool(
+        name = "capture_many",
+        description = "Capture 1..=8 cameras in one call with shared format/controls/region. Returns per-camera metadata and attaches up to four inline JPEGs; per-camera failures do not abort the batch.",
+        input_schema = input_schema_arc::<Parameters<CaptureManyArgs>>(),
+        output_schema = schema_arc::<CaptureManyOutput>()
+    )]
+    async fn capture_many(&self, Parameters(args): Parameters<CaptureManyArgs>) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        if let Err(e) = self.ensure_ready().await {
+            return tool_error(&e);
+        }
+        let inline = args.effective_inline();
+        let mut items = Vec::with_capacity(args.cameras.len());
+        let mut images = Vec::new();
+        let mut included = 0usize;
+        for camera in &args.cameras {
+            let include_inline = inline && included < 4;
+            let one = CapturePhotoArgs {
+                camera: camera.clone(),
+                format: args.format.clone(),
+                controls: args.controls.clone(),
+                persist_controls: args.persist_controls,
+                lock_exposure: Some(args.effective_lock_exposure()),
+                settle_ms: Some(args.effective_settle_ms()),
+                max_inline_width: Some(args.effective_max_inline_width()),
+                save: Some(args.effective_save()),
+                inline: Some(include_inline),
+                region: args.region,
             };
-            let file_path = if save {
-                let stem = format!(
-                    "{}_{}",
-                    name,
-                    chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ")
-                );
-                Some(captures.write_png(&frame, &stem)?.display().to_string())
-            } else {
-                None
-            };
-            Ok::<_, Error>((jpeg, inline_width, file_path))
-        })
-        .await;
-        let (jpeg, inline_width, file_path) = match encoded {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => return tool_error(&e),
-            Err(e) => return tool_error(&Error::Backend(format!("encode task panicked: {e}"))),
-        };
-
-        let apply_errors = self.registry.take_apply_errors(&summary.name);
-        self.audit.append(&CaptureAudit {
-            timestamp: captured_at.to_rfc3339(),
-            tool: "capture_photo",
-            camera: &summary.name,
-            file_path: file_path.as_deref(),
-            inline_width,
-        });
-        let out = CapturePhotoOutput {
-            camera: summary.name,
-            file_path,
-            saved: save,
-            actual_width: outcome.actual_format.width,
-            actual_height: outcome.actual_format.height,
-            fourcc: outcome.actual_format.fourcc.clone(),
-            fps: outcome.actual_format.fps,
-            fps_estimated: outcome.actual_format.fps_estimated,
-            settle_ms_used: outcome.settle_ms_used,
-            frame_age_ms,
-            warm: outcome.warm,
-            exposure_locked: outcome.exposure_locked,
-            exposure_lock_reason: outcome.exposure_lock_reason,
-            controls_applied: outcome.controls_applied,
-            controls_rejected: outcome
-                .controls_rejected
-                .into_iter()
-                .map(|(id, code)| RejectedControl { id, code })
-                .collect(),
-            apply_errors,
-            inline_width,
-            timestamp: captured_at.to_rfc3339(),
-            source: self.source.clone(),
-        };
-        let mut result = ok_json(out);
-        // Image first so the model sees it before the metadata block.
-        if inline {
+            match self.capture_internal(&one, "capture_many").await {
+                Ok(captured) => {
+                    if include_inline {
+                        images.push(captured.jpeg);
+                        included += 1;
+                    }
+                    items.push(CaptureManyItem {
+                        camera: camera.clone(),
+                        ok: true,
+                        capture: Some(captured.out),
+                        error: None,
+                        inline_included: include_inline,
+                    });
+                }
+                Err(e) => items.push(CaptureManyItem {
+                    camera: camera.clone(),
+                    ok: false,
+                    capture: None,
+                    error: Some(ErrorInfo {
+                        code: e.code().to_string(),
+                        message: e.to_string(),
+                    }),
+                    inline_included: false,
+                }),
+            }
+        }
+        let mut result = ok_json(CaptureManyOutput { captures: items });
+        for jpeg in images.into_iter().rev() {
             result.content.insert(
                 0,
                 ContentBlock::image(
                     base64::engine::general_purpose::STANDARD.encode(&jpeg),
+                    "image/jpeg",
+                ),
+            );
+        }
+        result
+    }
+
+    #[tool(
+        name = "capture_sequence",
+        description = "Capture 2..=8 frames from one camera at interval_ms. The first frame opens/settles if needed; later frames reuse the warm session. Up to four inline JPEGs are attached.",
+        input_schema = input_schema_arc::<Parameters<CaptureSequenceArgs>>(),
+        output_schema = schema_arc::<CaptureSequenceOutput>()
+    )]
+    async fn capture_sequence(
+        &self,
+        Parameters(args): Parameters<CaptureSequenceArgs>,
+    ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        if let Err(e) = self.ensure_ready().await {
+            return tool_error(&e);
+        }
+        let interval = args.effective_interval_ms();
+        let start = std::time::Instant::now();
+        let mut frames = Vec::with_capacity(args.frames as usize);
+        let mut images = Vec::new();
+        for index in 0..args.frames {
+            if index > 0 && interval > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
+            }
+            let include_inline = args.effective_inline() && index < 4;
+            let one = CapturePhotoArgs {
+                camera: args.camera.clone(),
+                format: args.format.clone(),
+                controls: args.controls.clone(),
+                persist_controls: args.persist_controls,
+                lock_exposure: Some(args.effective_lock_exposure()),
+                settle_ms: Some(args.effective_settle_ms()),
+                max_inline_width: Some(args.effective_max_inline_width()),
+                save: Some(args.effective_save()),
+                inline: Some(include_inline),
+                region: args.region,
+            };
+            match self
+                .capture_internal_suffixed(&one, "capture_sequence", Some(&format!("_f{index}")))
+                .await
+            {
+                Ok(captured) => {
+                    if include_inline {
+                        images.push(captured.jpeg);
+                    }
+                    frames.push(SequenceFrame {
+                        index,
+                        capture: captured.out,
+                        inline_included: include_inline,
+                    });
+                }
+                Err(e) => return tool_error(&e),
+            }
+        }
+        let camera = frames
+            .first()
+            .map(|f| f.capture.camera.clone())
+            .unwrap_or(args.camera);
+        let out = CaptureSequenceOutput {
+            camera,
+            frames,
+            interval_ms: interval,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        };
+        let mut result = ok_json(out);
+        for jpeg in images.into_iter().rev() {
+            result.content.insert(
+                0,
+                ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(&jpeg),
+                    "image/jpeg",
+                ),
+            );
+        }
+        result
+    }
+
+    #[tool(
+        name = "wait_for_change",
+        description = "Capture a baseline, then poll until the region's mean luma changes by threshold (0..1) or timeout_ms expires. Returns changed, score, samples, and before/after metadata + images.",
+        input_schema = input_schema_arc::<Parameters<WaitForChangeArgs>>(),
+        output_schema = schema_arc::<WaitForChangeOutput>()
+    )]
+    async fn wait_for_change(
+        &self,
+        Parameters(args): Parameters<WaitForChangeArgs>,
+    ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        if let Err(e) = self.ensure_ready().await {
+            return tool_error(&e);
+        }
+        let base = CapturePhotoArgs {
+            camera: args.camera.clone(),
+            format: None,
+            controls: None,
+            persist_controls: false,
+            lock_exposure: Some(args.effective_lock_exposure()),
+            settle_ms: Some(args.effective_settle_ms()),
+            max_inline_width: Some(args.effective_max_inline_width()),
+            save: Some(false),
+            inline: Some(args.effective_inline()),
+            region: args.region,
+        };
+        let before = match self.capture_internal(&base, "wait_for_change").await {
+            Ok(c) => c,
+            Err(e) => return tool_error(&e),
+        };
+        let baseline = crate::imageio::signature(&before.frame, 32, 24);
+        let threshold = args.effective_threshold();
+        let timeout = std::time::Duration::from_millis(args.effective_timeout_ms());
+        let interval = std::time::Duration::from_millis(args.effective_interval_ms());
+        let start = std::time::Instant::now();
+        let camera = before.out.camera.clone();
+        let mut last_out = before.out.clone();
+        let mut last_jpeg = before.jpeg.clone();
+        let mut samples = 1u32;
+        let mut score = 0.0f64;
+        let mut changed = false;
+
+        while start.elapsed() < timeout {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let sleep = interval.min(remaining);
+            if sleep.is_zero() {
+                break;
+            }
+            tokio::time::sleep(sleep).await;
+            let next = match self.capture_internal(&base, "wait_for_change").await {
+                Ok(c) => c,
+                Err(e) => return tool_error(&e),
+            };
+            samples += 1;
+            let sig = crate::imageio::signature(&next.frame, 32, 24);
+            score = crate::imageio::signature_diff(&baseline, &sig);
+            last_out = next.out;
+            last_jpeg = next.jpeg;
+            if score >= threshold {
+                changed = true;
+                break;
+            }
+        }
+
+        let out = WaitForChangeOutput {
+            camera,
+            changed,
+            score,
+            threshold,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            samples,
+            before: before.out,
+            after: last_out,
+        };
+        let mut result = ok_json(out);
+        if args.effective_inline() {
+            result.content.insert(
+                0,
+                ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(&last_jpeg),
+                    "image/jpeg",
+                ),
+            );
+            result.content.insert(
+                0,
+                ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(&before.jpeg),
                     "image/jpeg",
                 ),
             );
@@ -500,6 +814,78 @@ impl WebcamServer {
     }
 
     #[tool(
+        name = "set_camera_label",
+        description = "Set or clear a semantic camera label (e.g. 'door', 'desk') stored in the profile and returned by list_cameras. Labels are accepted as camera references when unambiguous.",
+        output_schema = schema_arc::<SetCameraLabelOutput>()
+    )]
+    async fn set_camera_label(
+        &self,
+        Parameters(args): Parameters<SetCameraLabelArgs>,
+    ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        if let Err(e) = self.ensure_ready().await {
+            return tool_error(&e);
+        }
+        match self.registry.set_label(&args.camera, args.label).await {
+            Ok(label) => {
+                let name = self
+                    .registry
+                    .resolve(&args.camera)
+                    .await
+                    .map(|s| s.name)
+                    .unwrap_or(args.camera);
+                ok_json(SetCameraLabelOutput { name, label })
+            }
+            Err(e) => tool_error(&e),
+        }
+    }
+
+    #[tool(
+        name = "list_captures",
+        description = "List saved PNG captures newest first, with size and modification time. Never lists symlinks or files outside the captures directory.",
+        output_schema = schema_arc::<ListCapturesOutput>()
+    )]
+    async fn list_captures(
+        &self,
+        Parameters(args): Parameters<ListCapturesArgs>,
+    ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        match self.captures.list(args.effective_limit()) {
+            Ok((captures, total)) => ok_json(ListCapturesOutput {
+                truncated: total > captures.len(),
+                captures,
+                total,
+            }),
+            Err(e) => tool_error(&e),
+        }
+    }
+
+    #[tool(
+        name = "delete_capture",
+        description = "Delete one saved PNG by file name (from list_captures). Paths, symlinks, and non-PNG names are rejected.",
+        output_schema = schema_arc::<DeleteCaptureOutput>()
+    )]
+    async fn delete_capture(
+        &self,
+        Parameters(args): Parameters<DeleteCaptureArgs>,
+    ) -> CallToolResult {
+        if let Err(e) = args.validate() {
+            return tool_error(&e);
+        }
+        match self.captures.delete(&args.name) {
+            Ok(deleted) => ok_json(DeleteCaptureOutput {
+                name: args.name,
+                deleted,
+            }),
+            Err(e) => tool_error(&e),
+        }
+    }
+
+    #[tool(
         name = "close_camera",
         description = "Close a camera's warm session (idempotent).",
         output_schema = schema_arc::<CloseCameraOutput>()
@@ -528,7 +914,7 @@ impl WebcamServer {
 
 #[tool_handler(
     name = "webcam-mcp",
-    instructions = "Webcam capture for agents: stable multi-camera identity, warm sessions, honest control reporting. Cold captures settle ~5.5 s; warm captures are fast — pre-warm with open_camera."
+    instructions = "Webcam capture for agents: stable multi-camera identity, semantic labels, warm sessions, honest control reporting, inline images with luma/sharpness metrics. Cold captures settle ~5.5 s; warm captures are fast — pre-warm with open_camera. Use capture_many for batches, capture_sequence for a burst, wait_for_change for motion/lighting, and list_captures for saved files."
 )]
 impl ServerHandler for WebcamServer {}
 
@@ -594,20 +980,28 @@ mod tests {
             max_inline_width: Some(64),
             save: Some(true),
             inline: None,
+            region: None,
         }
     }
 
     #[test]
-    fn tool_router_lists_six_tools_with_output_schemas() {
+    fn tool_router_lists_all_tools_with_output_schemas() {
         let router = WebcamServer::tool_router();
         let tools = router.list_all();
         let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names.len(), 12, "unexpected tool count: {names:?}");
         for expected in [
             "list_cameras",
             "open_camera",
             "capture_photo",
+            "capture_many",
+            "capture_sequence",
+            "wait_for_change",
             "get_camera_settings",
             "set_camera_settings",
+            "set_camera_label",
+            "list_captures",
+            "delete_capture",
             "close_camera",
         ] {
             assert!(
@@ -719,6 +1113,219 @@ mod tests {
         assert!(path.ends_with(".png"));
         assert!(std::path::Path::new(path).exists());
         assert_eq!(structured["saved"], true);
+    }
+
+    #[tokio::test]
+    async fn capture_photo_region_and_metrics() {
+        let (server, _) = server("region").await;
+        let mut args = capture_args("s600");
+        args.region = Some(crate::imageio::Region {
+            x: 8,
+            y: 8,
+            width: 16,
+            height: 16,
+        });
+        let result = server.capture_photo(Parameters(args)).await;
+        let structured = result.structured_content.expect("structuredContent");
+        assert_eq!(structured["actual_width"], 64);
+        assert_eq!(structured["output_width"], 16);
+        assert_eq!(structured["output_height"], 16);
+        assert_eq!(structured["region"]["x"], 8);
+        assert!(structured["mean_luma"].as_f64().unwrap() >= 0.0);
+        assert!(structured["sharpness"].as_f64().unwrap() >= 0.0);
+    }
+
+    #[tokio::test]
+    async fn capture_many_returns_per_camera_items_and_images() {
+        let (server, _) = server("many").await;
+        let result = server
+            .capture_many(Parameters(CaptureManyArgs {
+                cameras: vec!["s600".into(), "macbook-pro-camera".into()],
+                format: None,
+                controls: None,
+                persist_controls: false,
+                lock_exposure: Some(false),
+                settle_ms: Some(50),
+                max_inline_width: Some(64),
+                save: Some(false),
+                inline: Some(true),
+                region: None,
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(false));
+        let structured = result.structured_content.expect("structuredContent");
+        let items = structured["captures"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i["ok"] == true));
+        let images = result
+            .content
+            .iter()
+            .filter(|c| matches!(c, ContentBlock::Image(_)))
+            .count();
+        assert_eq!(images, 2);
+        assert!(items[0]["capture"]["mean_luma"].is_number());
+    }
+
+    #[tokio::test]
+    async fn capture_many_reports_per_camera_errors() {
+        let (server, _) = server("many-err").await;
+        let result = server
+            .capture_many(Parameters(CaptureManyArgs {
+                cameras: vec!["s600".into(), "does-not-exist".into()],
+                format: None,
+                controls: None,
+                persist_controls: false,
+                lock_exposure: Some(false),
+                settle_ms: Some(50),
+                max_inline_width: Some(64),
+                save: Some(false),
+                inline: Some(false),
+                region: None,
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(false));
+        let structured = result.structured_content.expect("structuredContent");
+        let items = structured["captures"].as_array().unwrap();
+        assert_eq!(items[0]["ok"], true);
+        assert_eq!(items[1]["ok"], false);
+        assert_eq!(items[1]["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn capture_sequence_returns_frames_and_images() {
+        let (server, _) = server("sequence").await;
+        let result = server
+            .capture_sequence(Parameters(CaptureSequenceArgs {
+                camera: "s600".into(),
+                frames: 3,
+                interval_ms: Some(0),
+                format: None,
+                controls: None,
+                persist_controls: false,
+                lock_exposure: Some(false),
+                settle_ms: Some(50),
+                max_inline_width: Some(64),
+                save: Some(false),
+                inline: Some(true),
+                region: None,
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(false));
+        let structured = result.structured_content.expect("structuredContent");
+        let frames = structured["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["index"], 0);
+        assert_eq!(frames[2]["index"], 2);
+        assert!(frames.iter().all(|f| f["inline_included"] == true));
+        assert_eq!(
+            result
+                .content
+                .iter()
+                .filter(|c| matches!(c, ContentBlock::Image(_)))
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_change_times_out_on_a_static_scene() {
+        let (server, _) = server("wait").await;
+        let result = server
+            .wait_for_change(Parameters(WaitForChangeArgs {
+                camera: "s600".into(),
+                region: None,
+                timeout_ms: Some(100),
+                interval_ms: Some(100),
+                threshold: Some(0.5),
+                max_inline_width: Some(64),
+                inline: Some(true),
+                settle_ms: Some(50),
+                lock_exposure: Some(false),
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(false));
+        let structured = result.structured_content.expect("structuredContent");
+        assert_eq!(structured["changed"], false);
+        assert_eq!(structured["score"], 0.0);
+        assert!(structured["samples"].as_u64().unwrap() >= 2);
+        assert_eq!(
+            result
+                .content
+                .iter()
+                .filter(|c| matches!(c, ContentBlock::Image(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn label_roundtrip_appears_in_list_cameras() {
+        let (server, _) = server("label").await;
+        let set = server
+            .set_camera_label(Parameters(SetCameraLabelArgs {
+                camera: "s600".into(),
+                label: Some("door".into()),
+            }))
+            .await;
+        let structured = set.structured_content.expect("structuredContent");
+        assert_eq!(structured["label"], "door");
+
+        let list = server.list_cameras(Parameters(ListCamerasArgs {})).await;
+        let structured = list.structured_content.expect("structuredContent");
+        let s600 = structured["cameras"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "emeet-smartcam-s600")
+            .unwrap();
+        assert_eq!(s600["label"], "door");
+
+        let _ = server
+            .set_camera_label(Parameters(SetCameraLabelArgs {
+                camera: "s600".into(),
+                label: None,
+            }))
+            .await;
+        let list = server.list_cameras(Parameters(ListCamerasArgs {})).await;
+        let structured = list.structured_content.expect("structuredContent");
+        let s600 = structured["cameras"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "emeet-smartcam-s600")
+            .unwrap();
+        assert!(s600["label"].is_null());
+    }
+
+    #[tokio::test]
+    async fn list_and_delete_captures() {
+        let (server, _) = server("captures").await;
+        let captured = server.capture_photo(Parameters(capture_args("s600"))).await;
+        let structured = captured.structured_content.expect("structuredContent");
+        let name = std::path::Path::new(structured["file_path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        let list = server
+            .list_captures(Parameters(ListCapturesArgs { limit: None }))
+            .await;
+        let structured = list.structured_content.expect("structuredContent");
+        assert_eq!(structured["total"], 1);
+        assert_eq!(structured["captures"][0]["name"], name);
+
+        let deleted = server
+            .delete_capture(Parameters(DeleteCaptureArgs { name: name.clone() }))
+            .await;
+        let structured = deleted.structured_content.expect("structuredContent");
+        assert_eq!(structured["deleted"], true);
+
+        let list = server
+            .list_captures(Parameters(ListCapturesArgs { limit: None }))
+            .await;
+        let structured = list.structured_content.expect("structuredContent");
+        assert_eq!(structured["total"], 0);
     }
 
     #[tokio::test]

@@ -144,17 +144,46 @@ npx @modelcontextprotocol/inspector webcam-mcp
 
 | Tool | Purpose |
 |---|---|
-| `list_cameras` | Registry names, identity, status, top formats, exposed controls |
+| `list_cameras` | Registry names, identity, status, semantic label, top formats (`formats_truncated` when more exist), exposed and writable controls |
 | `open_camera` | Pre-warm a session (format + settle) without capturing; starts the stream/LED |
-| `capture_photo` | Capture with format/control overrides → inline JPEG + full-res PNG + metadata (`save: false` skips the file, `inline: false` skips the image) |
+| `capture_photo` | Capture with format/control/region overrides → inline JPEG, optional PNG, `mean_luma`/`sharpness`, and metadata (`save: false` skips the file, `inline: false` skips the image) |
+| `capture_many` | Capture 1–8 cameras in one call; per-camera results, up to four inline images |
+| `capture_sequence` | Capture 2–8 frames from one camera at `interval_ms`; first opens/settles if needed, later frames reuse the warm session |
+| `wait_for_change` | Baseline + poll until the region's mean luma changes by `threshold` or `timeout_ms` expires; returns before/after frames and a score |
 | `get_camera_settings` | Active format + full control state (opens the session, starting the stream/LED) |
 | `set_camera_settings` | Apply controls — honest rejections from one error vocabulary |
+| `set_camera_label` | Set/clear a semantic label (`door`, `desk`) persisted in the profile |
+| `list_captures` | List saved PNGs newest first (size, mtime) |
+| `delete_capture` | Delete one saved PNG by file name; paths and symlinks are rejected |
 | `close_camera` | Close a warm session (idempotent) |
 
 Every tool declares an `outputSchema` and returns `structuredContent` with a mirrored
-text block; `capture_photo` additionally returns the inline image. Failures are
-`isError: true` text blocks carrying `{error: {code, message}}` and no
-`structuredContent`, so an error can never violate the tool's success schema.
+text block; `capture_photo`, `capture_many`, `capture_sequence`, and `wait_for_change`
+additionally return inline images. Failures are `isError: true` text blocks carrying
+`{error: {code, message}}` and no `structuredContent`, so an error can never violate
+the tool's success schema.
+
+A monitoring call can crop to the area that matters and get a numeric quality signal:
+
+```json
+{
+  "camera": "emeet-smartcam-s600",
+  "format": {"width": 640, "height": 480},
+  "settle_ms": 300,
+  "save": false,
+  "max_inline_width": 640,
+  "region": {"x": 0, "y": 0, "width": 320, "height": 240}
+}
+```
+
+`output_width`/`output_height` are the delivered crop; `mean_luma` is 0–255 and
+`sharpness` is the variance of the 3×3 Laplacian on luma (higher is sharper). The
+saved PNG and the inline JPEG both use the crop. `capture_many` shares the same
+fields across its cameras; it attaches at most four images and marks the rest
+`inline_included: false`. `capture_sequence` does the same for 2–8 frames from
+one camera, with an optional `interval_ms`. `wait_for_change` captures a
+baseline and polls the region, returning `changed`, `score`, `samples`, and the
+before/after frames.
 
 ### CLI
 
@@ -200,15 +229,25 @@ The hardware suites share the physical cameras, so run them serially.
 - **Reservations and failures**: a capture reserves the camera until its blocking task really
   finishes, so a dropped client request or timeout cannot wedge it. `grab_timeout`,
   `stale_frame`, and backend hiccups keep the warm handle (marked unsettled) for the next
-  capture; only unplug, TCC denial, or `device_busy` close it.
+  capture; only unplug, TCC denial, or `device_busy` close it. Validation errors raised
+  before the stream is touched (`not_supported_by_camera`, `invalid_param`, `out_of_range`)
+  keep the settled bit, so a rejected format does not silently reset a manual exposure lock.
+- **Labels and saved files**: `set_camera_label` stores a semantic label in
+  `profiles.json`; `list_cameras` returns it, and an unambiguous label is
+  accepted as a camera reference. Saved PNGs live under
+  `<config>/captures`; `list_captures` never follows symlinks, and `delete_capture`
+  accepts only a plain `.png` file name. There is no automatic retention.
 - **macOS controls are reported by what the device really exposes**: mode controls map
   to booleans (`focus_auto`, `exposure_auto`, `whitebalance_auto`; `true` = auto or
   continuous (1/2), `false` = locked or custom (0/3)). Writable on the S600 class:
   those three plus `focus_manual` (where the camera supports custom lens positions),
-  `zoom_digital`, and `exposure_target_bias`. Read-only: `iso`, `lens_aperture`,
-  `exposure_face_driven`, `low_light_comp`, `distortion_correction`. An id the camera
-  never reports returns `not_supported_by_camera`; a reported but read-only control
-  returns `not_exposed_by_backend`; a mode/lens position the camera cannot do returns
+  `zoom_digital`, and `exposure_target_bias` — but only when the reported range is
+  usable (`max > min`). A zero-width range is read-only (`manual_supported: false`,
+  `range: null`) and its out-of-range default is dropped, so an agent never sees
+  `0..0` or `3.4e38`. Read-only: `iso`, `lens_aperture`, `exposure_face_driven`,
+  `low_light_comp`, `distortion_correction`. An id the camera never reports returns
+  `not_supported_by_camera`; a reported but read-only control returns
+  `not_exposed_by_backend`; a mode/lens position the camera cannot do returns
   `not_supported_by_camera`. There is no silent emulation.
 - **Capability and persisted-setting honesty**: `list_cameras` includes
   `capabilities_error` when the probe fails, so empty `formats_top`/`controls_supported`

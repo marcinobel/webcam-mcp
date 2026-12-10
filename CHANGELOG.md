@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `capture_many` for 1–8 cameras in one call, with per-camera results and up
+  to four inline images.
+- `capture_sequence` for 2–8 frames from one camera with an optional interval.
+- `wait_for_change` baseline/poll tool returning `changed`, `score`, `samples`,
+  and before/after frames.
+- `set_camera_label`, `list_captures`, and `delete_capture`.
+- Region crops and `mean_luma`/`sharpness` metrics on captures.
+- Semantic labels, `formats_total`/`formats_truncated`, and
+  `controls_writable` in `list_cameras`.
+- Schema defaults for settle, inline width, lock exposure, save, and wait
+  parameters.
+
+### Fixed
+
+- Zero-width control ranges (for example S600 zoom/bias) no longer advertise
+  `manual_supported` or leak `f32::MAX` defaults.
+- A pre-mutation validation error (rejected format/control) no longer cools a
+  warm session and resets a manual exposure lock.
+- `exposure_lock_reason` now explains an already-locked exposure when the call
+  did not request a lock.
+
 ## [0.1.0] - 2026-12-10
 
 First public release.

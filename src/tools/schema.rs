@@ -9,10 +9,11 @@
 use crate::backend::{
     ActiveFormat, ControlDescriptor, ControlValue, FormatDescriptor, FormatRequest,
 };
+use crate::imageio::{CaptureFile, Region};
 use crate::registry::{CameraStatus, ControlChange, ControlRejection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const SETTLE_MS_DEFAULT: u64 = 4500;
 pub const SETTLE_MS_MIN: u64 = 0;
@@ -29,9 +30,60 @@ pub const CAMERA_REF_MAX: usize = 256;
 pub const CONTROL_ID_MAX: usize = 64;
 pub const CONTROL_STRING_MAX: usize = 1_024;
 pub const FOURCC_MAX: usize = 8;
+pub const CAPTURE_MANY_MAX: usize = 8;
+pub const CAPTURE_SEQUENCE_MAX: u32 = 8;
+pub const SEQUENCE_INTERVAL_MAX: u64 = 2_000;
+pub const LABEL_MAX: usize = 64;
+pub const WAIT_TIMEOUT_DEFAULT: u64 = 10_000;
+pub const WAIT_TIMEOUT_MAX: u64 = 60_000;
+pub const WAIT_INTERVAL_DEFAULT: u64 = 500;
+pub const WAIT_INTERVAL_MIN: u64 = 100;
+pub const WAIT_THRESHOLD_DEFAULT: f64 = 0.02;
+pub const CAPTURES_LIST_DEFAULT: u32 = 50;
+pub const CAPTURES_LIST_MAX: u32 = 500;
 
 fn invalid(msg: String) -> crate::backend::Error {
     crate::backend::Error::InvalidParam(msg)
+}
+
+fn default_settle_ms() -> Option<u64> {
+    Some(SETTLE_MS_DEFAULT)
+}
+
+fn default_inline_width() -> Option<u32> {
+    Some(INLINE_WIDTH_DEFAULT)
+}
+
+fn default_true() -> Option<bool> {
+    Some(true)
+}
+
+fn default_false() -> Option<bool> {
+    Some(false)
+}
+
+fn default_wait_timeout() -> Option<u64> {
+    Some(WAIT_TIMEOUT_DEFAULT)
+}
+
+fn default_wait_interval() -> Option<u64> {
+    Some(WAIT_INTERVAL_DEFAULT)
+}
+
+fn default_wait_threshold() -> Option<f64> {
+    Some(WAIT_THRESHOLD_DEFAULT)
+}
+
+fn default_captures_limit() -> Option<u32> {
+    Some(CAPTURES_LIST_DEFAULT)
+}
+
+fn default_wait_inline_width() -> Option<u32> {
+    Some(640)
+}
+
+fn default_sequence_interval() -> Option<u64> {
+    Some(0)
 }
 
 fn validate_camera_ref(camera: &str) -> crate::backend::Result<()> {
@@ -112,6 +164,45 @@ fn validate_format(format: Option<&FormatRequest>) -> crate::backend::Result<()>
     Ok(())
 }
 
+fn validate_region(region: Option<Region>) -> crate::backend::Result<()> {
+    let Some(r) = region else {
+        return Ok(());
+    };
+    if r.width < 8 || r.height < 8 {
+        return Err(invalid(format!(
+            "region must be at least 8x8, got {}x{}",
+            r.width, r.height
+        )));
+    }
+    if r.width > FORMAT_MAX_DIM || r.height > FORMAT_MAX_DIM {
+        return Err(invalid(format!(
+            "region must be <= {FORMAT_MAX_DIM}x{FORMAT_MAX_DIM}"
+        )));
+    }
+    if u64::from(r.x) + u64::from(r.width) > u64::from(FORMAT_MAX_DIM)
+        || u64::from(r.y) + u64::from(r.height) > u64::from(FORMAT_MAX_DIM)
+    {
+        return Err(invalid(format!(
+            "region x={} y={} {}x{} exceeds the maximum frame",
+            r.x, r.y, r.width, r.height
+        )));
+    }
+    Ok(())
+}
+
+fn validate_label(label: &str) -> crate::backend::Result<()> {
+    if label.len() > LABEL_MAX {
+        return Err(invalid(format!(
+            "label must be <= {LABEL_MAX} bytes, got {}",
+            label.len()
+        )));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(invalid("label must not contain control characters".into()));
+    }
+    Ok(())
+}
+
 fn validate_settle(ms: Option<u64>) -> crate::backend::Result<()> {
     if let Some(ms) = ms {
         if !(SETTLE_MS_MIN..=SETTLE_MS_MAX).contains(&ms) {
@@ -138,10 +229,18 @@ pub struct CameraInfo {
     pub unique_string: Option<String>,
     pub index: u32,
     pub status: CameraStatus,
+    /// User-assigned semantic label, e.g. "door" or "3D printer".
+    pub label: Option<String>,
     /// Supported formats sorted by pixel count descending (cap 8).
     pub formats_top: Vec<FormatDescriptor>,
+    /// Total formats reported by the camera (may exceed `formats_top.len()`).
+    pub formats_total: usize,
+    /// True when `formats_top` omits formats.
+    pub formats_truncated: bool,
     /// Control ids the camera exposes — honest capability reporting (plan §6).
     pub controls_supported: Vec<String>,
+    /// Control ids that can actually be written (manual or auto).
+    pub controls_writable: Vec<String>,
     /// Why the capability probe failed, when it did; empty lists then mean
     /// "unknown", not "none" (plan §6).
     pub capabilities_error: Option<String>,
@@ -167,7 +266,7 @@ pub struct OpenCameraArgs {
     pub format: Option<FormatRequest>,
     /// Convergence time before the session is reported ready (default 4500 ms).
     #[serde(default)]
-    #[schemars(range(min = 0, max = 30000))]
+    #[schemars(default = "default_settle_ms", range(min = 0, max = 30000))]
     pub settle_ms: Option<u64>,
 }
 
@@ -214,22 +313,28 @@ pub struct CapturePhotoArgs {
     pub persist_controls: bool,
     /// Lock exposure for the still (default true).
     #[serde(default)]
+    #[schemars(default = "default_true")]
     pub lock_exposure: Option<bool>,
     /// Convergence after open/format change (default 4500 ms; warm captures skip it).
     #[serde(default)]
-    #[schemars(range(min = 0, max = 30000))]
+    #[schemars(default = "default_settle_ms", range(min = 0, max = 30000))]
     pub settle_ms: Option<u64>,
     /// Inline image width in px (default 1280; never upscales).
     #[serde(default)]
-    #[schemars(range(min = 64, max = 3840))]
+    #[schemars(default = "default_inline_width", range(min = 64, max = 3840))]
     pub max_inline_width: Option<u32>,
     /// Save the full-resolution PNG under <config>/captures (default true).
     #[serde(default)]
+    #[schemars(default = "default_true")]
     pub save: Option<bool>,
     /// Include the inline JPEG in the response (default true). False returns
     /// metadata only; `save:false` separately stops the disk write.
     #[serde(default)]
+    #[schemars(default = "default_true")]
     pub inline: Option<bool>,
+    /// Crop to this rectangle before encoding, saving, and computing metrics.
+    #[serde(default)]
+    pub region: Option<Region>,
 }
 
 impl CapturePhotoArgs {
@@ -247,6 +352,7 @@ impl CapturePhotoArgs {
         if let Some(c) = &self.controls {
             validate_controls(c)?;
         }
+        validate_region(self.region)?;
         Ok(())
     }
 
@@ -286,16 +392,29 @@ pub struct CapturePhotoOutput {
     pub saved: bool,
     pub actual_width: u32,
     pub actual_height: u32,
+    /// Width of the delivered image after the optional region crop.
+    pub output_width: u32,
+    /// Height of the delivered image after the optional region crop.
+    pub output_height: u32,
+    /// Crop applied to the frame, echoed from the request.
+    pub region: Option<Region>,
     pub fourcc: String,
     pub fps: f64,
     /// True when `fps` is the advertised/format rate, not a verified duration.
     pub fps_estimated: bool,
-    /// Convergence time actually spent (small on warm captures).
+    /// Time spent in the settle/flush/grab pipeline, not the requested settle.
     pub settle_ms_used: u64,
     /// Age of the delivered frame from its device PTS, when available.
     pub frame_age_ms: Option<u64>,
+    /// Mean luma of the delivered image, 0..=255.
+    pub mean_luma: f64,
+    /// Variance of the 3x3 Laplacian on luma; higher is sharper.
+    pub sharpness: f64,
     /// True when an open session with an unchanged format was reused.
     pub warm: bool,
+    /// Whether this call asked to lock exposure.
+    pub exposure_lock_requested: bool,
+    /// Whether the camera's exposure is currently locked.
     pub exposure_locked: bool,
     pub exposure_lock_reason: Option<String>,
     pub controls_applied: Vec<String>,
@@ -308,6 +427,459 @@ pub struct CapturePhotoOutput {
     pub timestamp: String,
     /// Backend provenance, e.g. "nokhwa-avf".
     pub source: String,
+}
+
+// ---------------------------------------------------------------------------
+// capture_many
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CaptureManyArgs {
+    /// Cameras to capture, 1..=8 unique references.
+    pub cameras: Vec<String>,
+    /// Shared requested format; omitted fields keep each camera's current/backend choice.
+    #[serde(default)]
+    pub format: Option<FormatRequest>,
+    /// Shared controls to apply to every camera (max 32 entries).
+    #[serde(default)]
+    pub controls: Option<BTreeMap<String, ControlValue>>,
+    /// Persist applied control values to each camera profile (default false).
+    #[serde(default)]
+    pub persist_controls: bool,
+    /// Lock exposure for every still (default true).
+    #[serde(default)]
+    #[schemars(default = "default_true")]
+    pub lock_exposure: Option<bool>,
+    /// Convergence after open/format change (default 4500 ms; warm captures skip it).
+    #[serde(default)]
+    #[schemars(default = "default_settle_ms", range(min = 0, max = 30000))]
+    pub settle_ms: Option<u64>,
+    /// Inline image width in px (default 1280; never upscales).
+    #[serde(default)]
+    #[schemars(default = "default_inline_width", range(min = 64, max = 3840))]
+    pub max_inline_width: Option<u32>,
+    /// Save a full-resolution PNG per camera (default false for a batch).
+    #[serde(default)]
+    #[schemars(default = "default_false")]
+    pub save: Option<bool>,
+    /// Include inline JPEGs (default true). At most four images are attached;
+    /// the rest are metadata-only so a vision model is not overloaded.
+    #[serde(default)]
+    #[schemars(default = "default_true")]
+    pub inline: Option<bool>,
+    /// Shared crop rectangle applied to every camera.
+    #[serde(default)]
+    pub region: Option<Region>,
+}
+
+impl CaptureManyArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        if self.cameras.is_empty() || self.cameras.len() > CAPTURE_MANY_MAX {
+            return Err(invalid(format!(
+                "cameras must contain 1..={CAPTURE_MANY_MAX} entries, got {}",
+                self.cameras.len()
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for camera in &self.cameras {
+            validate_camera_ref(camera)?;
+            if !seen.insert(camera.as_str()) {
+                return Err(invalid(format!("camera '{camera}' is listed twice")));
+            }
+        }
+        validate_settle(self.settle_ms)?;
+        validate_format(self.format.as_ref())?;
+        validate_region(self.region)?;
+        if let Some(w) = self.max_inline_width {
+            if !(INLINE_WIDTH_MIN..=INLINE_WIDTH_MAX).contains(&w) {
+                return Err(invalid(format!(
+                    "max_inline_width must be in [{INLINE_WIDTH_MIN}, {INLINE_WIDTH_MAX}], got {w}"
+                )));
+            }
+        }
+        if let Some(c) = &self.controls {
+            validate_controls(c)?;
+        }
+        Ok(())
+    }
+
+    pub fn effective_settle_ms(&self) -> u64 {
+        self.settle_ms.unwrap_or(SETTLE_MS_DEFAULT)
+    }
+
+    pub fn effective_max_inline_width(&self) -> u32 {
+        self.max_inline_width.unwrap_or(INLINE_WIDTH_DEFAULT)
+    }
+
+    pub fn effective_lock_exposure(&self) -> bool {
+        self.lock_exposure.unwrap_or(true)
+    }
+
+    pub fn effective_save(&self) -> bool {
+        self.save.unwrap_or(false)
+    }
+
+    pub fn effective_inline(&self) -> bool {
+        self.inline.unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ErrorInfo {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct CaptureManyItem {
+    pub camera: String,
+    pub ok: bool,
+    pub capture: Option<CapturePhotoOutput>,
+    pub error: Option<ErrorInfo>,
+    /// True when this item's image is attached to the tool result.
+    pub inline_included: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct CaptureManyOutput {
+    pub captures: Vec<CaptureManyItem>,
+}
+
+// ---------------------------------------------------------------------------
+// capture_sequence
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CaptureSequenceArgs {
+    /// Camera reference: registry name, unique id, human-name substring, or index.
+    pub camera: String,
+    /// Number of frames, 2..=8. The first opens/settles if needed; later frames
+    /// reuse the warm session.
+    #[schemars(range(min = 2, max = 8))]
+    pub frames: u32,
+    /// Delay between frames (default 0, max 2000 ms).
+    #[serde(default)]
+    #[schemars(default = "default_sequence_interval", range(min = 0, max = 2000))]
+    pub interval_ms: Option<u64>,
+    /// Requested format; omitted fields keep the current/backend choice.
+    #[serde(default)]
+    pub format: Option<FormatRequest>,
+    /// Controls to apply before the first frame (max 32 entries).
+    #[serde(default)]
+    pub controls: Option<BTreeMap<String, ControlValue>>,
+    /// Persist applied control values to the camera profile (default false).
+    #[serde(default)]
+    pub persist_controls: bool,
+    /// Lock exposure for every frame (default true).
+    #[serde(default)]
+    #[schemars(default = "default_true")]
+    pub lock_exposure: Option<bool>,
+    /// Convergence for the first cold frame (default 4500 ms).
+    #[serde(default)]
+    #[schemars(default = "default_settle_ms", range(min = 0, max = 30000))]
+    pub settle_ms: Option<u64>,
+    /// Inline image width in px (default 1280; never upscales).
+    #[serde(default)]
+    #[schemars(default = "default_inline_width", range(min = 64, max = 3840))]
+    pub max_inline_width: Option<u32>,
+    /// Save a full-resolution PNG per frame (default false).
+    #[serde(default)]
+    #[schemars(default = "default_false")]
+    pub save: Option<bool>,
+    /// Include inline JPEGs (default true). At most four images are attached.
+    #[serde(default)]
+    #[schemars(default = "default_true")]
+    pub inline: Option<bool>,
+    /// Crop applied to every frame.
+    #[serde(default)]
+    pub region: Option<Region>,
+}
+
+impl CaptureSequenceArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        validate_camera_ref(&self.camera)?;
+        if !(2..=CAPTURE_SEQUENCE_MAX).contains(&self.frames) {
+            return Err(invalid(format!(
+                "frames must be in [2, {CAPTURE_SEQUENCE_MAX}], got {}",
+                self.frames
+            )));
+        }
+        if let Some(ms) = self.interval_ms {
+            if ms > SEQUENCE_INTERVAL_MAX {
+                return Err(invalid(format!(
+                    "interval_ms must be <= {SEQUENCE_INTERVAL_MAX}, got {ms}"
+                )));
+            }
+        }
+        validate_settle(self.settle_ms)?;
+        validate_format(self.format.as_ref())?;
+        validate_region(self.region)?;
+        if let Some(w) = self.max_inline_width {
+            if !(INLINE_WIDTH_MIN..=INLINE_WIDTH_MAX).contains(&w) {
+                return Err(invalid(format!(
+                    "max_inline_width must be in [{INLINE_WIDTH_MIN}, {INLINE_WIDTH_MAX}], got {w}"
+                )));
+            }
+        }
+        if let Some(c) = &self.controls {
+            validate_controls(c)?;
+        }
+        Ok(())
+    }
+
+    pub fn effective_interval_ms(&self) -> u64 {
+        self.interval_ms.unwrap_or(0)
+    }
+
+    pub fn effective_settle_ms(&self) -> u64 {
+        self.settle_ms.unwrap_or(SETTLE_MS_DEFAULT)
+    }
+
+    pub fn effective_max_inline_width(&self) -> u32 {
+        self.max_inline_width.unwrap_or(INLINE_WIDTH_DEFAULT)
+    }
+
+    pub fn effective_save(&self) -> bool {
+        self.save.unwrap_or(false)
+    }
+
+    pub fn effective_inline(&self) -> bool {
+        self.inline.unwrap_or(true)
+    }
+
+    pub fn effective_lock_exposure(&self) -> bool {
+        self.lock_exposure.unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SequenceFrame {
+    pub index: u32,
+    pub capture: CapturePhotoOutput,
+    /// True when this frame's image is attached to the tool result.
+    pub inline_included: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct CaptureSequenceOutput {
+    pub camera: String,
+    pub frames: Vec<SequenceFrame>,
+    pub interval_ms: u64,
+    pub elapsed_ms: u64,
+}
+
+// ---------------------------------------------------------------------------
+// wait_for_change
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct WaitForChangeArgs {
+    /// Camera reference: registry name, unique id, human-name substring, or index.
+    pub camera: String,
+    /// Crop used for the change score and the returned images.
+    #[serde(default)]
+    pub region: Option<Region>,
+    /// Maximum wait (default 10000 ms).
+    #[serde(default)]
+    #[schemars(default = "default_wait_timeout", range(min = 100, max = 60000))]
+    pub timeout_ms: Option<u64>,
+    /// Poll interval (default 500 ms).
+    #[serde(default)]
+    #[schemars(default = "default_wait_interval", range(min = 100, max = 5000))]
+    pub interval_ms: Option<u64>,
+    /// Mean absolute luma difference (0..1) that counts as a change (default 0.02).
+    #[serde(default)]
+    #[schemars(default = "default_wait_threshold")]
+    pub threshold: Option<f64>,
+    /// Inline image width for the before/after frames (default 640).
+    #[serde(default)]
+    #[schemars(default = "default_wait_inline_width", range(min = 64, max = 3840))]
+    pub max_inline_width: Option<u32>,
+    /// Include before/after images (default true).
+    #[serde(default)]
+    #[schemars(default = "default_true")]
+    pub inline: Option<bool>,
+    /// Convergence for the first cold capture (default 4500 ms).
+    #[serde(default)]
+    #[schemars(default = "default_settle_ms", range(min = 0, max = 30000))]
+    pub settle_ms: Option<u64>,
+    /// Lock exposure during the wait (default false; a locked exposure makes
+    /// lighting changes visible instead of being auto-corrected).
+    #[serde(default)]
+    #[schemars(default = "default_false")]
+    pub lock_exposure: Option<bool>,
+}
+
+impl WaitForChangeArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        validate_camera_ref(&self.camera)?;
+        validate_region(self.region)?;
+        validate_settle(self.settle_ms)?;
+        if let Some(ms) = self.timeout_ms {
+            if !(100..=WAIT_TIMEOUT_MAX).contains(&ms) {
+                return Err(invalid(format!(
+                    "timeout_ms must be in [100, {WAIT_TIMEOUT_MAX}], got {ms}"
+                )));
+            }
+        }
+        if let Some(ms) = self.interval_ms {
+            if !(WAIT_INTERVAL_MIN..=5000).contains(&ms) {
+                return Err(invalid(format!(
+                    "interval_ms must be in [{WAIT_INTERVAL_MIN}, 5000], got {ms}"
+                )));
+            }
+        }
+        if let Some(t) = self.threshold {
+            if !t.is_finite() || !(0.001..=0.5).contains(&t) {
+                return Err(invalid(format!(
+                    "threshold must be a finite number in [0.001, 0.5], got {t}"
+                )));
+            }
+        }
+        if let Some(w) = self.max_inline_width {
+            if !(INLINE_WIDTH_MIN..=INLINE_WIDTH_MAX).contains(&w) {
+                return Err(invalid(format!(
+                    "max_inline_width must be in [{INLINE_WIDTH_MIN}, {INLINE_WIDTH_MAX}], got {w}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective_timeout_ms(&self) -> u64 {
+        self.timeout_ms.unwrap_or(WAIT_TIMEOUT_DEFAULT)
+    }
+
+    pub fn effective_interval_ms(&self) -> u64 {
+        self.interval_ms.unwrap_or(WAIT_INTERVAL_DEFAULT)
+    }
+
+    pub fn effective_threshold(&self) -> f64 {
+        self.threshold.unwrap_or(WAIT_THRESHOLD_DEFAULT)
+    }
+
+    pub fn effective_max_inline_width(&self) -> u32 {
+        self.max_inline_width.unwrap_or(640)
+    }
+
+    pub fn effective_inline(&self) -> bool {
+        self.inline.unwrap_or(true)
+    }
+
+    pub fn effective_settle_ms(&self) -> u64 {
+        self.settle_ms.unwrap_or(SETTLE_MS_DEFAULT)
+    }
+
+    pub fn effective_lock_exposure(&self) -> bool {
+        self.lock_exposure.unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct WaitForChangeOutput {
+    pub camera: String,
+    pub changed: bool,
+    /// Mean absolute luma difference (0..1) of the last comparison.
+    pub score: f64,
+    pub threshold: f64,
+    pub elapsed_ms: u64,
+    pub samples: u32,
+    pub before: CapturePhotoOutput,
+    pub after: CapturePhotoOutput,
+}
+
+// ---------------------------------------------------------------------------
+// set_camera_label
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SetCameraLabelArgs {
+    /// Camera reference: registry name, unique id, human-name substring, or index.
+    pub camera: String,
+    /// Semantic label, e.g. "door". Empty clears it.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl SetCameraLabelArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        validate_camera_ref(&self.camera)?;
+        if let Some(label) = &self.label {
+            validate_label(label)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SetCameraLabelOutput {
+    pub name: String,
+    pub label: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// list_captures / delete_capture
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ListCapturesArgs {
+    /// Maximum files to return (default 50, max 500).
+    #[serde(default)]
+    #[schemars(default = "default_captures_limit", range(min = 1, max = 500))]
+    pub limit: Option<u32>,
+}
+
+impl ListCapturesArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        if let Some(limit) = self.limit {
+            if !(1..=CAPTURES_LIST_MAX).contains(&limit) {
+                return Err(invalid(format!(
+                    "limit must be in [1, {CAPTURES_LIST_MAX}], got {limit}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective_limit(&self) -> usize {
+        self.limit.unwrap_or(CAPTURES_LIST_DEFAULT) as usize
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ListCapturesOutput {
+    pub captures: Vec<CaptureFile>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct DeleteCaptureArgs {
+    /// File name returned by list_captures (no path separators).
+    pub name: String,
+}
+
+impl DeleteCaptureArgs {
+    pub fn validate(&self) -> crate::backend::Result<()> {
+        if self.name.is_empty() || self.name.len() > 256 {
+            return Err(invalid("capture name must be 1..=256 bytes".into()));
+        }
+        if self.name.contains('/') || self.name.contains('\\') || self.name.contains("..") {
+            return Err(invalid(
+                "capture name must be a file name, not a path".into(),
+            ));
+        }
+        if !self.name.ends_with(".png") {
+            return Err(invalid("capture name must end with .png".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct DeleteCaptureOutput {
+    pub name: String,
+    pub deleted: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +1008,9 @@ mod tests {
         assert!(find_number(&s, "maximum").contains(&30000.0));
         assert!(find_number(&s, "maximum").contains(&3840.0));
         assert!(find_number(&s, "minimum").contains(&64.0));
+        assert_eq!(props["settle_ms"]["default"], serde_json::json!(4500));
+        assert_eq!(props["lock_exposure"]["default"], serde_json::json!(true));
+        assert_eq!(props["save"]["default"], serde_json::json!(true));
     }
 
     #[test]
@@ -533,6 +1108,62 @@ mod tests {
     }
 
     #[test]
+    fn batch_wait_and_capture_history_validation() {
+        let batch: CaptureManyArgs = serde_json::from_value(serde_json::json!({
+            "cameras": ["s600", "s600-2"], "save": false, "inline": true
+        }))
+        .unwrap();
+        assert!(batch.validate().is_ok());
+        assert!(!batch.effective_save());
+        assert_eq!(batch.effective_settle_ms(), SETTLE_MS_DEFAULT);
+
+        let dup: CaptureManyArgs = serde_json::from_value(serde_json::json!({
+            "cameras": ["s600", "s600"]
+        }))
+        .unwrap();
+        assert!(dup.validate().is_err());
+
+        let seq: CaptureSequenceArgs = serde_json::from_value(serde_json::json!({
+            "camera": "s600", "frames": 3
+        }))
+        .unwrap();
+        assert!(seq.validate().is_ok());
+        assert_eq!(seq.effective_interval_ms(), 0);
+
+        let bad_seq: CaptureSequenceArgs = serde_json::from_value(serde_json::json!({
+            "camera": "s600", "frames": 1
+        }))
+        .unwrap();
+        assert!(bad_seq.validate().is_err());
+
+        let wait: WaitForChangeArgs = serde_json::from_value(serde_json::json!({
+            "camera": "s600"
+        }))
+        .unwrap();
+        assert!(wait.validate().is_ok());
+        assert_eq!(wait.effective_timeout_ms(), WAIT_TIMEOUT_DEFAULT);
+        assert_eq!(wait.effective_threshold(), WAIT_THRESHOLD_DEFAULT);
+
+        let bad_wait: WaitForChangeArgs = serde_json::from_value(serde_json::json!({
+            "camera": "s600", "threshold": 2.0
+        }))
+        .unwrap();
+        assert!(bad_wait.validate().is_err());
+
+        let bad_delete: DeleteCaptureArgs = serde_json::from_value(serde_json::json!({
+            "name": "../evil.png"
+        }))
+        .unwrap();
+        assert!(bad_delete.validate().is_err());
+
+        let bad_label: SetCameraLabelArgs = serde_json::from_value(serde_json::json!({
+            "camera": "s600", "label": "door\n"
+        }))
+        .unwrap();
+        assert!(bad_label.validate().is_err());
+    }
+
+    #[test]
     fn outputs_serialize_with_expected_keys() {
         let out = CapturePhotoOutput {
             camera: "s600".into(),
@@ -540,12 +1171,18 @@ mod tests {
             saved: true,
             actual_width: 1920,
             actual_height: 1080,
+            output_width: 1920,
+            output_height: 1080,
+            region: None,
             fourcc: "MJPG".into(),
             fps: 30.0,
             fps_estimated: false,
             settle_ms_used: 4500,
             frame_age_ms: Some(42),
+            mean_luma: 128.0,
+            sharpness: 12.5,
             warm: false,
+            exposure_lock_requested: true,
             exposure_locked: true,
             exposure_lock_reason: None,
             controls_applied: vec!["brightness".into()],

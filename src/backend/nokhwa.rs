@@ -345,6 +345,14 @@ fn backend_can_write(id: &str) -> bool {
     }
 }
 
+fn finite_float(value: f64) -> Option<ControlValue> {
+    value.is_finite().then_some(ControlValue::Float(value))
+}
+
+fn float_default(value: f64, min: f64, max: f64) -> Option<ControlValue> {
+    (value.is_finite() && value >= min && value <= max).then_some(ControlValue::Float(value))
+}
+
 fn control_descriptor(c: &CameraControl) -> Option<ControlDescriptor> {
     let id = control_id(c.control())?.to_string();
     let label = c.name().to_string();
@@ -382,18 +390,19 @@ fn control_descriptor(c: &CameraControl) -> Option<ControlDescriptor> {
                     possible.iter().min().copied()? as f64,
                     possible.iter().max().copied()? as f64,
                 );
+                let usable = max > min;
                 Some(ControlDescriptor {
                     id,
                     label,
                     value_type: ValueType::Int,
-                    range: Some(Range {
+                    range: usable.then_some(Range {
                         min,
                         max,
                         step: Some(1.0),
                     }),
                     default: Some(ControlValue::Int(*default)),
                     auto_supported: false,
-                    manual_supported: writable,
+                    manual_supported: writable && usable,
                     current: Some(ControlValue::Int(*value)),
                 })
             }
@@ -404,20 +413,25 @@ fn control_descriptor(c: &CameraControl) -> Option<ControlDescriptor> {
             value,
             step,
             default,
-        } => Some(ControlDescriptor {
-            id,
-            label,
-            value_type: ValueType::Int,
-            range: Some(Range {
-                min: *min as f64,
-                max: *max as f64,
-                step: Some(*step as f64),
-            }),
-            default: Some(ControlValue::Int(*default)),
-            auto_supported: false,
-            manual_supported: writable,
-            current: Some(ControlValue::Int(*value)),
-        }),
+        } => {
+            let (min_f, max_f) = (*min as f64, *max as f64);
+            let usable = max_f > min_f;
+            Some(ControlDescriptor {
+                id,
+                label,
+                value_type: ValueType::Int,
+                range: usable.then_some(Range {
+                    min: min_f,
+                    max: max_f,
+                    step: (*step > 0).then_some(*step as f64),
+                }),
+                default: (*default >= *min && *default <= *max)
+                    .then_some(ControlValue::Int(*default)),
+                auto_supported: false,
+                manual_supported: writable && usable,
+                current: Some(ControlValue::Int(*value)),
+            })
+        }
         ControlValueDescription::Integer {
             value,
             default,
@@ -441,20 +455,23 @@ fn control_descriptor(c: &CameraControl) -> Option<ControlDescriptor> {
             value,
             step,
             default,
-        } => Some(ControlDescriptor {
-            id,
-            label,
-            value_type: ValueType::Float,
-            range: Some(Range {
-                min: *min,
-                max: *max,
-                step: Some(*step),
-            }),
-            default: Some(ControlValue::Float(*default)),
-            auto_supported: false,
-            manual_supported: writable,
-            current: Some(ControlValue::Float(*value)),
-        }),
+        } => {
+            let usable = *max > *min;
+            Some(ControlDescriptor {
+                id,
+                label,
+                value_type: ValueType::Float,
+                range: usable.then_some(Range {
+                    min: *min,
+                    max: *max,
+                    step: (*step > f64::MIN_POSITIVE).then_some(*step),
+                }),
+                default: float_default(*default, *min, *max),
+                auto_supported: false,
+                manual_supported: writable && usable,
+                current: Some(ControlValue::Float(*value)),
+            })
+        }
         ControlValueDescription::Float {
             value,
             default,
@@ -466,7 +483,7 @@ fn control_descriptor(c: &CameraControl) -> Option<ControlDescriptor> {
                 label,
                 value_type: ValueType::Float,
                 range: None,
-                default: Some(ControlValue::Float(*default)),
+                default: finite_float(*default),
                 auto_supported: false,
                 manual_supported: writable,
                 current: Some(ControlValue::Float(*value)),
@@ -1753,6 +1770,57 @@ mod tests {
         assert_eq!(d.current, Some(ControlValue::Bool(false)));
         assert_eq!(d.default, None);
         assert!(d.auto_supported);
+        assert!(d.manual_supported);
+    }
+
+    #[test]
+    fn degenerate_float_range_is_not_advertised_as_writable() {
+        let control = CameraControl::new(
+            KnownCameraControl::Zoom,
+            "Zoom".into(),
+            ControlValueDescription::FloatRange {
+                min: 0.0,
+                max: 0.0,
+                value: 0.0,
+                step: 1.0,
+                default: f32::MAX as f64,
+            },
+            vec![],
+            true,
+        );
+        let d = control_descriptor(&control).expect("zoom descriptor");
+        assert_eq!(d.id, "zoom_digital");
+        assert_eq!(d.range, None);
+        assert_eq!(d.default, None);
+        assert!(!d.manual_supported);
+        assert_eq!(d.current, Some(ControlValue::Float(0.0)));
+    }
+
+    #[test]
+    fn usable_float_range_stays_writable() {
+        let control = CameraControl::new(
+            KnownCameraControl::Zoom,
+            "Zoom".into(),
+            ControlValueDescription::FloatRange {
+                min: 1.0,
+                max: 4.0,
+                value: 1.0,
+                step: 0.1,
+                default: 1.0,
+            },
+            vec![],
+            true,
+        );
+        let d = control_descriptor(&control).expect("zoom descriptor");
+        assert_eq!(
+            d.range,
+            Some(Range {
+                min: 1.0,
+                max: 4.0,
+                step: Some(0.1),
+            })
+        );
+        assert_eq!(d.default, Some(ControlValue::Float(1.0)));
         assert!(d.manual_supported);
     }
 

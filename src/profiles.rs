@@ -28,6 +28,9 @@ pub struct Profile {
     /// Last observed backend index (weak binding — index drift is expected).
     pub last_index: Option<u32>,
     pub human_name: String,
+    /// User-assigned semantic label ("door", "desk", ...).
+    #[serde(default)]
+    pub label: Option<String>,
     /// Pinned format re-applied on open (plan §6 persist semantics).
     #[serde(default)]
     pub format: Option<FormatRequest>,
@@ -123,6 +126,7 @@ mod tests {
             unique_string: Some("s600-1".into()),
             last_index: Some(1),
             human_name: "EMEET SmartCam S600".into(),
+            label: Some("desk".into()),
             format: Some(FormatRequest {
                 width: Some(1920),
                 height: Some(1080),
@@ -141,6 +145,7 @@ mod tests {
             Some(&ControlValue::Int(70))
         );
         assert_eq!(prof.format.as_ref().unwrap().width, Some(1920));
+        assert_eq!(prof.label.as_deref(), Some("desk"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -163,6 +168,7 @@ mod tests {
             unique_string: None,
             last_index: None,
             human_name: "Cam".into(),
+            label: None,
             format: None,
             controls: [("brightness".to_string(), ControlValue::Int(v))]
                 .into_iter()

@@ -143,19 +143,25 @@ fn structured(result: &Value) -> &Value {
 
 #[test]
 #[ignore]
-fn mcp_stdio_handshake_lists_six_tools_and_captures() {
+fn mcp_stdio_handshake_lists_tools_and_captures() {
     let mut client = McpClient::spawn("handshake");
     client.init();
 
     let tools = client.request("tools/list", json!({}));
     let list = tools["tools"].as_array().expect("tools array");
-    assert_eq!(list.len(), 6, "expected six tools: {list:?}");
+    assert_eq!(list.len(), 12, "expected twelve tools: {list:?}");
     for expected in [
         "list_cameras",
         "open_camera",
         "capture_photo",
+        "capture_many",
+        "capture_sequence",
+        "wait_for_change",
         "get_camera_settings",
         "set_camera_settings",
+        "set_camera_label",
+        "list_captures",
+        "delete_capture",
         "close_camera",
     ] {
         let tool = list

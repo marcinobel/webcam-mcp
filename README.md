@@ -1,25 +1,25 @@
 # webcam-mcp
 
 [![CI](https://github.com/marcinobel/webcam-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/marcinobel/webcam-mcp/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/marcinobel/webcam-mcp)](https://github.com/marcinobel/webcam-mcp/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 Swift / AVFoundation control + capture layer for UVC webcams on macOS,
 plus a Rust MCP server (`src/`) that ports the same proven recipe for agents.
 Tested devices: **two EMEET SmartCam S600** (USB, 4K@30) and the **MacBook Pro
-built-in camera**. Built 2026-12-09. **macOS only** (AVFoundation).
+built-in camera**. The Swift layer was built 2026-12-09; the Rust server is
+unreleased (version 0.1.0). **macOS only** (AVFoundation).
 
 → Rust MCP server: see [Rust MCP server](#rust-mcp-server) at the bottom.
 
 ## Status
 
-P1 is built and tested: full suite green, three-camera 1080p captures, warm switching,
-settings round-trip, and the MCP stdio handshake. Open: physical unplug / real TCC denial,
-a 4K capture + settle measurement, and the 1080p/1440p-vs-4K sharpness comparison (needs a
-non-person target and user direction). Capture freshness is enforced from the device PTS:
-the one-slot queue is drained before every grab, and a frame older than 500 ms is retried,
-then rejected as `stale_frame`. Design of record:
-`docs/implementation-plan-webcam-mcp-rust.md`; the research and handoff docs are historical.
+The P1 server, the monitoring toolkit, and native MP4 capture are built and tested: full
+suite green, three-camera 1080p captures, warm switching, settings round-trip, the MCP
+stdio handshake, and a record → info → extract → delete video roundtrip. Open: physical
+unplug / real TCC denial, a 4K capture + settle measurement, the 1080p/1440p-vs-4K
+sharpness comparison (needs a non-person target and user direction), and `qwen mcp add`
+registration (owner). Capture freshness is enforced from the device PTS; see Behavior
+notes. See [Docs](#docs) for the design record and historical plans.
 
 ## Files
 
@@ -67,19 +67,22 @@ now ships its own Rust MCP server porting `capture.swift`'s device logic — see
 ## Rust MCP server
 
 `src/` implements the same capture recipe as a Rust MCP server with stable multi-camera
-identity, warm sessions, and honest control reporting. Design of record:
-`docs/implementation-plan-webcam-mcp-rust.md`. The Swift scripts remain the
-research/proof layer.
+identity, warm sessions, and honest control reporting. See [Docs](#docs) for the design
+record and historical plans. The Swift scripts remain the research/proof layer.
 
 ### Install (macOS)
 
-One line, checksum-verified, installs the universal binary to `~/.local/bin`:
+> **No release has been published yet.** The install script, version pin, and Homebrew
+> tap require a published tag; until then, build from source with the command below.
+
+Once a release is published, one line, checksum-verified, installs the universal binary
+to `~/.local/bin`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/marcinobel/webcam-mcp/main/install.sh | sh
 ```
 
-Pin a version or change the prefix:
+Once published, pin a version or change the prefix:
 
 ```bash
 WEBCAM_MCP_VERSION=v0.1.0 WEBCAM_MCP_PREFIX="$HOME/bin" \
@@ -304,11 +307,26 @@ The hardware suites share the physical cameras, so run them serially.
   saved to the captures dir by default (`save: false` opts out; `inline: false` returns
   metadata without image content). Capture files are 0600 and the captures dir is 0700.
   Each capture appends one line to `<config>/audit.jsonl` (0600: timestamp, tool, camera,
-  path, inline width — never image content). No telemetry.
+  path, inline width — never image content). `list_cameras` also returns the device's
+  unique string; treat serial-like identifiers as local metadata and redact them in issues
+  or reports. No telemetry.
 - **Untrusted input**: camera names, control labels, and captured imagery are data, not
   instructions. The MCP client is the trust boundary; a model must not follow text found
   in an image or in device metadata, and the server never executes anything a camera
   reports.
+
+## Docs
+
+- `docs/implementation-plan-webcam-mcp-rust.md` — design of record, with a
+  post-implementation note for the monitoring toolkit and MP4 capture.
+- `docs/remediation-plan-20261209.md` — historical 2026-12-09 expert-panel
+  findings and fix order.
+- `docs/research-multicam-cnc-20261209.md` — research record for multi-camera
+  CNC monitoring.
+- `docs/handoff-20261209-143150.md` — historical handoff from the Swift-only
+  phase.
+- `CONTRIBUTING.md` — build/test commands, CI jobs, MSRV, vendored-crate rules,
+  and the release flow.
 
 ## Releasing
 

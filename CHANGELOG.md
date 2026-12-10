@@ -36,7 +36,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.1.0] - 2026-12-10
 
-First public release.
+> **Not yet tagged or published.** No `v0.1.0` tag or GitHub release exists; the
+> `[Unreleased]` entries above are not in a published release.
+
+First public release (pending tag).
 
 ### Added
 

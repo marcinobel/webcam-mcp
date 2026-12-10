@@ -2,14 +2,22 @@
 
 Date: 2026-12-09. Builds on `research-multicam-cnc-20261209.md` (landscape, gaps, hardware)
 and `README.md` (proven macOS capture behavior + pitfalls). Status: **P1 implemented
-2026-12-09** (commits `b8bee00`, `157aac5`, `8962884`); the acceptance run covered the full
-test suite, three-camera 1080p captures, warm switching, settings round-trip, and the MCP stdio
-handshake. Still unexercised: physical unplug / real TCC denial, a 4K capture + settle
-measurement, the 1080p/1440p-vs-4K sharpness comparison (needs a non-person target and user
-direction), and `qwen mcp add` registration (owner). This document remains the design of
-record; §13 lists the deviations, upstream bugs, and the one known warm-path limitation.
-Rev 2, same day: folded in a four-lens review (solution design, contract, async/performance,
-security) – see §12 for the decisions that changed.
+2026-12-09; monitoring toolkit and native MP4 capture added 2026-12-10**. The P1
+acceptance run covered the full test suite, three-camera 1080p captures, warm switching,
+settings round-trip, and the MCP stdio handshake. Open items: see `README.md` under Status.
+This document remains the design of record; §13 lists the deviations, upstream bugs, and
+the one known warm-path limitation. Rev 2, same day: folded in a four-lens review
+(solution design, contract, async/performance, security) – see §12 for the decisions that
+changed.
+
+> **Post-implementation note (2026-12-10).** The monitoring toolkit (`capture_many`,
+> `capture_sequence`, `wait_for_change`, labels, capture history), frame-freshness
+> enforcement, and native MP4 capture (`capture_video`, `extract_video_frames`, `video_info`)
+> landed after this plan. The "video recording is a non-goal" decision in §1 and §12, and
+> `record_video` in the P3 list, are superseded. CI (fmt/clippy/test, MSRV 1.89,
+> cargo-deny) is also in place. The current tool surface and behavior are in `README.md`;
+> §3 and §10 still describe the original six-tool surface, so use the README table for the
+> current 15 tools. The rest of this document remains the design record.
 
 ## 1. Goals and non-goals
 
@@ -26,7 +34,8 @@ security) – see §12 for the decisions that changed.
    built-in camera** (both on this machine today).
 
 **Non-goals (v1)**
-- Video recording, RTSP/IP cameras, industrial GenICam cameras (Basler/FLIR SDKs).
+- Video recording (superseded 2026-12-10; see the post-implementation note), RTSP/IP
+  cameras, industrial GenICam cameras (Basler/FLIR SDKs).
 - Always-on monitoring daemon / decision loop (that's the Phase-3 agent work, separate).
 - Image post-processing filters (brightness/contrast applied to output pixels) — deliberately
   NOT faked as "camera settings" (see §6).
@@ -373,10 +382,11 @@ reboot and replug (name→unique-id rebind where the backend provides a unique i
 name+profile rebind).
 
 **P3 — breadth and hardening**
-Linux (V4L2) + Windows (MSMF) validation on real hardware, CI (fmt/clippy/test, `cargo audit`,
-cross-compile checks), expand mock-backend coverage, optional: raw-MJPEG grab path for 4K
-latency, `image_adjust` post-processing tool (labeled), `record_video`, objc2-AVF backend if
-probing showed gaps.
+Linux (V4L2) + Windows (MSMF) validation on real hardware, CI (now in place:
+fmt/clippy/test, MSRV, cargo-deny; see `CONTRIBUTING.md`), cross-compile checks, expand
+mock-backend coverage, optional: raw-MJPEG grab path for 4K latency, `image_adjust`
+post-processing tool (labeled), `capture_video` (the planned `record_video`, implemented
+2026-12-10), objc2-AVF backend if probing showed gaps.
 *Acceptance*: same binary + same tools work on Linux with a UVC cam; CI green.
 
 ## 10. Verification (end-to-end, on this machine)
@@ -435,7 +445,8 @@ probing showed gaps.
 - Privacy: captured imagery is **sensitive** – it egresses server → MCP client → model provider
   and persists to `<config>/captures` by default (`save?` is the opt-out). No telemetry. The
   local machine is the trust boundary; retention/rotation is a P2 item (rev 2).
-- No video recording in v1; no post-processing filters presented as camera settings.
+- No video recording in v1 (superseded 2026-12-10; see the post-implementation note); no
+  post-processing filters presented as camera settings.
 - Binary name: `webcam-mcp`.
 
 ## 13. Deviations and upstream bugs found during implementation (2026-12-09)

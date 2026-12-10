@@ -5,6 +5,14 @@ Date: 2026-12-09. Source: the whole-project expert panel review of `d4293c2`
 sub-claims inside partial findings). This plan is the fix order and the
 judgment calls; it does not change code by itself.
 
+> **Status (2026-12-10):** historical planning record. The capture-correctness and lifecycle
+> work it describes is reflected in the current P1 server; this is not a live task list.
+> Current open items are in `README.md` under Status. The §6 owner decisions landed as
+> shipped defaults: captures save by default, there is no automatic retention, and the
+> server stays stdio-only. The current manifest and CI use Rust 1.89; §4.4's 1.88
+> recommendation is historical. §8 is superseded: the repository is public and releases
+> are tag-driven.
+
 Finding numbers below refer to the panel report. The plan fixes every
 confirmed finding, probes the two not-proven ones cheaply, and takes no action
 on the rejected one. Anything that changes user-visible behavior or rewrites

@@ -2,7 +2,8 @@
 
 ## Supported versions
 
-The latest `0.1.x` release receives fixes. Pre-release tags are not supported.
+The latest published `0.1.x` release receives fixes. No release has been published yet;
+until then, fixes land on `main`. Pre-release tags are not supported.
 
 ## Reporting a vulnerability
 

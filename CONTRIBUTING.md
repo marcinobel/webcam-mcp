@@ -1,11 +1,13 @@
 # Contributing
 
+For the tool surface, behavior notes, and registration, see `README.md`.
+
 ## Requirements
 
 - macOS 14+ (the server is AVFoundation-only; Linux/Windows are not supported).
 - Rust 1.89+ (`rust-version` in `Cargo.toml`).
 - A camera for the hardware suites; the built-in camera is enough for most
-  checks, an EMEET S600 is used by the tests that assert 720p/1080p/4K formats.
+  checks, an EMEET S600 is used by the tests that assert 720p/1080p formats.
 
 ## Build and test
 
@@ -20,9 +22,20 @@ Hardware and end-to-end suites are `#[ignore]`d because hosted runners have no
 camera and no TCC grant. Run them locally, serially, before a release:
 
 ```bash
-cargo test --test backend_hardware -- --ignored --test-threads=1
-cargo test --test mcp_stdio -- --ignored --test-threads=1
+cargo test --test backend_hardware -- --ignored --nocapture --test-threads=1
+cargo test --test mcp_stdio -- --ignored --nocapture --test-threads=1
 ```
+
+## CI
+
+GitHub Actions runs three jobs on every push to `main` and on every pull request:
+
+- `check` on `macos-15`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test`, and `cargo build --release`.
+- `msrv` on `macos-15`: `cargo check --locked` with Rust 1.89.0. This job enforces the MSRV
+  declared by `rust-version` in `Cargo.toml`.
+- `deny` on `ubuntu-latest`: `cargo deny check` for advisories, bans, licenses, and sources.
+  Documented advisory ignores live in `deny.toml`.
 
 ## Vendored crates
 
